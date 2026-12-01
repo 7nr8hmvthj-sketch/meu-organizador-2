@@ -5,6 +5,7 @@ import { publicProcedure, router } from "./_core/trpc";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import * as db from "./db";
+import { computeMonthlySummary, getQueryEndDate, getQueryStartDate } from "./financialEngine";
 import { sql } from "drizzle-orm";
 
 import bcrypt from "bcryptjs";
@@ -647,6 +648,7 @@ export const appRouter = router({
             createdBy: ctx.user.username,
           };
           if (ev.workplaceId !== undefined) e.workplaceId = ev.workplaceId;
+          e.value = ev.value !== undefined && ev.value !== null ? String(ev.value) : null;
           return e;
         });
         const results = await db.createManyEvents(eventsToCreate);
@@ -1095,182 +1097,34 @@ export const appRouter = router({
      *  - unlinkedSummary: plantões avulsos sem vínculo
      *  - totalRecebimentos: soma geral
      *  - receivingMonth/Year: mês de recebimento (input)
-     *  - workedMonth/Year: mês de competência (input - 1)
+     *  - workedMonth/Year: mês de competência padrão (recebimento - 1)
      *
-     * Prioridade de cálculo por plantão:
-     *   1. value > 0 → usa diretamente como valor fixo
-     *   2. startTime + endTime → calcula horas, multiplica por hourlyRate
-     *   3. Regex no campo type/description → detecta padrões "7-13", "7-19", etc.
+     * Toda a regra de cálculo vive em ./financialEngine (funções puras e testadas).
      */
     getMonthlySummary: nonTrainerProcedure
       .input(z.object({ month: z.number().min(1).max(12), year: z.number() }))
       .query(async ({ ctx, input }) => {
         const { month, year } = input;
 
-        // Mês de recebimento (input) → cada workplace tem seu próprio paymentDelayMonths
-        // A queryStart cobre até 12 meses atrás para suportar qualquer atraso
-        const maxDelay = 12;
-        const queryStartYear = month - maxDelay <= 0
-          ? year - Math.ceil((maxDelay - month + 1) / 12)
-          : year;
-        const queryStartMonth = ((month - maxDelay - 1 + 12 * 12) % 12) + 1;
-        const queryStart = `${queryStartYear}-${String(queryStartMonth).padStart(2, '0')}-01`;
-        // queryEnd = último dia do mês de recebimento (mês atual, pois ciclos podem terminar nele)
-        const queryLastDay = new Date(year, month, 0).getDate();
-        const queryEnd = `${year}-${String(month).padStart(2, '0')}-${String(queryLastDay).padStart(2, '0')}`;
+        // A janela de consulta cobre delay máximo (12) + mês de competência + ciclo quebrado
+        const queryStart = getQueryStartDate(month, year);
+        const queryEnd = getQueryEndDate(month, year);
 
-        // workedMonth global (para plantões avulsos e compatibilidade) = mês anterior ao recebimento
-        let workedMonth = month - 1;
-        let workedYear = year;
-        if (workedMonth < 1) { workedMonth = 12; workedYear--; }
+        const [allEvents, userWorkplaces, unlinked, adjustments] = await Promise.all([
+          db.getEventsByDateRange(ctx.user.userId, queryStart, queryEnd),
+          db.getWorkplaces(ctx.user.userId),
+          db.getUnlinkedRates(ctx.user.userId),
+          db.getWorkplaceAdjustments(ctx.user.userId, month, year),
+        ]);
 
-        const allEvents = await db.getEventsByDateRange(ctx.user.userId, queryStart, queryEnd);
-        const userWorkplaces = await db.getWorkplaces(ctx.user.userId);
-        const unlinked = await db.getUnlinkedRates(ctx.user.userId);
-
-        // ─── Função auxiliar: detecta horas via regex no texto ───────────
-        const parseHoursFromText = (text: string): number => {
-          if (!text) return 0;
-          if (/\b(7-19|07-19|19-7|19-07)\b/.test(text)) return 12;
-          if (/\b(7-13|07-13|13-19|13-7)\b/.test(text)) return 6;
-          // Lógica em minutos para intervalos genéricos (ex: "19-07")
-          const m = text.match(/\b(\d{1,2})-(\d{1,2})\b/);
-          if (m) {
-            let start = parseInt(m[1], 10) * 60;
-            let end = parseInt(m[2], 10) * 60;
-            // Guard clause: plantão de 24h (ex: 7-7 = 24h)
-            if (start === end) return 24;
-            if (end < start) end += 1440; // cruza meia-noite
-            return (end - start) / 60;
-          }
-          return 0;
-        };
-
-        // ─── Função auxiliar: calcula horas via startTime/endTime ─────────────
-        const parseHoursFromTimes = (startTime?: string | null, endTime?: string | null): number => {
-          if (!startTime || !endTime) return 0;
-          const [sh, sm] = startTime.split(':').map(Number);
-          const [eh, em] = endTime.split(':').map(Number);
-          if (isNaN(sh) || isNaN(sm) || isNaN(eh) || isNaN(em)) return 0;
-          let start = sh * 60 + sm;
-          let end = eh * 60 + em;
-          // Guard clause: plantão de 24h (ex: 07:00 → 07:00 do dia seguinte)
-          if (start === end) return 24;
-          // Plantão que cruza meia-noite (ex: 19:00 → 07:00)
-          if (end < start) end += 1440;
-          return (end - start) / 60;
-        };
-
-        // ─── Função principal: valor e horas de um plantão ───────────────────
-        const calcShift = (event: any, hourlyRate: number): { hours: number; value: number } => {
-          if (event.isCancelled) return { hours: 0, value: 0 }; // Agora ele SOMA os plantões Passados
-          const savedValue = event.value ? parseFloat(String(event.value)) : 0;
-          if (savedValue > 0) return { hours: 0, value: savedValue };
-          const hoursFromTime = parseHoursFromTimes(event.startTime, event.endTime);
-          if (hoursFromTime > 0) return { hours: hoursFromTime, value: hoursFromTime * hourlyRate };
-          const textToSearch = `${event.type ?? ''} ${event.description ?? ''}`;
-          const hoursFromText = parseHoursFromText(textToSearch);
-          if (hoursFromText > 0) return { hours: hoursFromText, value: hoursFromText * hourlyRate };
-          return { hours: 0, value: 0 };
-        };
-
-        // ─── Calcular por workplace usando ciclo de pagamento ─────────────────
-        let totalRecebimentos = 0;
-        const workplacesSummary: { id: number; workplaceId: number; name: string; workplaceName: string; hourlyRate: number; hours: number; total: number; cycleStart: string; cycleEnd: string; rawHours: number; overrideHours: number | null; adjustmentReason: string | null; totalHours: number; totalValue: number }[] = [];
-
-        const adjustments = await db.getWorkplaceAdjustments(ctx.user.userId, month, year);
-
-        console.log(`[Finance] getMonthlySummary: month=${month} year=${year} | workedMonth=${workedMonth} workedYear=${workedYear}`);
-        console.log(`[Finance] queryStart=${queryStart} queryEnd=${queryEnd} | allEvents=${allEvents.length} | userWorkplaces=${userWorkplaces.length}`);
-        allEvents.forEach(ev => console.log(`[Finance] DB event: id=${ev.id} type=${ev.type} date=${ev.date} startTime=${ev.startTime} endTime=${ev.endTime} workplaceId=${ev.workplaceId} isPassed=${ev.isPassed}`));
-
-        for (const wp of userWorkplaces) {
-          const rate = parseFloat(String(wp.hourlyRate));
-          const cutoffDay = wp.cycleEndDay;
-
-          // Cada workplace tem seu próprio atraso de pagamento
-          // Ex: HC com paymentDelayMonths=3 e month=5 (maio) → workedMonth = 5-3 = 2 (fevereiro)
-          const delay = wp.paymentDelayMonths ?? 1;
-          let wpWorkedMonth = month - delay;
-          let wpWorkedYear = year;
-          while (wpWorkedMonth < 1) { wpWorkedMonth += 12; wpWorkedYear--; }
-
-          let prevM = wpWorkedMonth - 1; let prevY = wpWorkedYear;
-          if (prevM < 1) { prevM = 12; prevY--; }
-
-          // Garantir dias válidos — cycleEndDay=31 em mês de 30 dias gera datas inválidas
-          const lastDayPrevM = new Date(prevY, prevM, 0).getDate();
-          const lastDayWorkedM = new Date(wpWorkedYear, wpWorkedMonth, 0).getDate();
-          const startDay = Math.min(cutoffDay + 1, lastDayPrevM);
-          const endDay = Math.min(cutoffDay, lastDayWorkedM);
-          const refStart = `${prevY}-${String(prevM).padStart(2, '0')}-${String(startDay).padStart(2, '0')}`;
-          const refEnd = `${wpWorkedYear}-${String(wpWorkedMonth).padStart(2, '0')}-${String(endDay).padStart(2, '0')}`;
-
-          let rawHours = 0;
-          let wpFixedValues = 0;
-
-          for (const event of allEvents) {
-            const eventDate = typeof event.date === 'string' ? event.date.substring(0, 10) : new Date(event.date).toISOString().substring(0, 10);
-            if (eventDate < refStart || eventDate > refEnd) {
-              console.log(`[Finance] FORA DO CICLO: ${event.type} em ${eventDate} (ciclo: ${refStart} a ${refEnd})`);
-              continue;
-            }
-            if (!event.workplaceId || event.workplaceId !== wp.id) {
-              console.log(`[Finance] SEM VÍNCULO: ${event.type} em ${eventDate} (workplaceId=${event.workplaceId}, wp.id=${wp.id})`);
-              continue;
-            }
-            const { hours, value } = calcShift(event, rate);
-            console.log(`[Finance] EVENTO: ${event.type} em ${eventDate} | startTime=${event.startTime} endTime=${event.endTime} | horas=${hours} valor=${value} isPassed=${event.isPassed}`);
-            if (hours === 0 && value > 0) wpFixedValues += value;
-            else rawHours += hours;
-          }
-
-          // Override de horas
-          // Correção 1: overrideHours=0 não deve zerar horas reais — usar || null (falsy) em vez de !== null
-          const adj = adjustments.find((a: any) => a.workplaceId === wp.id);
-          const overrideHours = (adj?.overrideHours !== null && adj?.overrideHours !== undefined)
-            ? parseFloat(String(adj.overrideHours)) || null  // 0 vira null → usa rawHours
-            : null;
-          const adjustmentReason = adj?.reason ?? null;
-          const totalHours = overrideHours !== null ? overrideHours : rawHours;
-          const totalValue = (totalHours * rate) + wpFixedValues;
-
-          totalRecebimentos += totalValue;
-          workplacesSummary.push({ id: wp.id, workplaceId: wp.id, name: wp.name, workplaceName: wp.name, hourlyRate: rate, hours: totalHours, total: totalValue, cycleStart: refStart, cycleEnd: refEnd, rawHours, overrideHours, adjustmentReason, totalHours, totalValue });
-        }
-
-        // ─── Calcular plantões avulsos (mês cheio do mês trabalhado) ──────────
-        const startAvulso = `${workedYear}-${String(workedMonth).padStart(2, '0')}-01`;
-        const lastDayAvulso = new Date(workedYear, workedMonth, 0).getDate();
-        const endAvulso = `${workedYear}-${String(workedMonth).padStart(2, '0')}-${String(lastDayAvulso).padStart(2, '0')}`;
-        const unlinkedSummary: { id: number; name: string; type: string; hourlyRate: number; hours: number; total: number }[] = [];
-
-        for (const rateObj of unlinked) {
-          let hours = 0;
-          let fixedValues = 0;
-          const rateValue = parseFloat(String(rateObj.hourlyRate));
-          for (const event of allEvents) {
-            const eventDate = typeof event.date === 'string' ? event.date.substring(0, 10) : new Date(event.date).toISOString().substring(0, 10);
-            if (eventDate < startAvulso || eventDate > endAvulso) continue;
-            if (event.workplaceId || event.type !== rateObj.name) continue;
-            const { hours: h, value: v } = calcShift(event, rateValue);
-            if (h === 0 && v > 0) fixedValues += v;
-            else hours += h;
-          }
-          const total = (hours * rateValue) + fixedValues;
-          totalRecebimentos += total;
-          unlinkedSummary.push({ id: rateObj.id, name: rateObj.name, type: rateObj.type, hourlyRate: rateValue, hours, total });
-        }
-
-        return {
-          receivingMonth: month,
-          receivingYear: year,
-          workedMonth,
-          workedYear,
-          workplacesSummary,
-          unlinkedSummary,
-          totalRecebimentos,
-        };
+        return computeMonthlySummary({
+          month,
+          year,
+          events: allEvents,
+          workplaces: userWorkplaces,
+          unlinkedRates: unlinked,
+          adjustments,
+        });
       }),
 
     saveAdjustment: nonTrainerProcedure
@@ -1278,17 +1132,22 @@ export const appRouter = router({
         workplaceId: z.number(),
         month: z.number().min(1).max(12),
         year: z.number(),
-        overrideHours: z.number(),
+        // 0 zera o mês; null limpa o ajuste e volta ao cálculo automático
+        overrideHours: z.number().min(0).nullable(),
         reason: z.string().nullable().optional(),
       }))
       .mutation(async ({ ctx, input }) => {
+        const userWorkplaces = await db.getWorkplaces(ctx.user.userId);
+        if (!userWorkplaces.some((wp) => wp.id === input.workplaceId)) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Workplace not found" });
+        }
         const result = await db.upsertWorkplaceAdjustment(
           ctx.user.userId,
           input.workplaceId,
           input.month,
           input.year,
           input.overrideHours,
-          input.reason ?? null
+          input.overrideHours === null ? null : (input.reason ?? null)
         );
         return { success: !!result };
       }),
