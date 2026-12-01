@@ -156,11 +156,13 @@ const adminProcedure = protectedProcedure.use(async ({ ctx, next }) => {
 // Trainers e managers acessam a agenda do owner; demais acessam a própria
 let _managedUserIds: Map<number, number[]> = new Map();
 let _managedCacheAt = 0;
+// TTL curto: não há rota de delegação no app (agenda_managers é gerida direto no banco)
+const MANAGED_CACHE_TTL_MS = 30 * 1000;
 
 const getEffectiveUserId = async (user: { role: string; userId: number }): Promise<number> => {
-  // Invalidar cache a cada 5 minutos
+  // Invalidar cache a cada 30 segundos
   const now = Date.now();
-  if (now - _managedCacheAt > 5 * 60 * 1000) {
+  if (now - _managedCacheAt > MANAGED_CACHE_TTL_MS) {
     _managedUserIds.clear();
     _managedCacheAt = now;
   }
@@ -214,11 +216,12 @@ const normalizeCategory = (cat: any) => ({
 
 const normalizeCategories = (cats: any[]) => cats.map(normalizeCategory);
 
-// Força meio-dia UTC para evitar bug de dia anterior por timezone
-const parseDateSafe = (dateString: string) => {
-  if (dateString.length === 10) return new Date(`${dateString}T12:00:00Z`);
-  return new Date(dateString);
-};
+// Divide a coluna de tags (CSV) em tags normalizadas (trim + lowercase), sem vazias
+const parseDiaryTags = (tags: string | null | undefined): string[] =>
+  (tags ?? "").split(",").map(t => t.trim().toLowerCase()).filter(Boolean);
+
+// Data estrita YYYY-MM-DD
+const dateStringSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Data deve estar no formato YYYY-MM-DD");
 
 export const appRouter = router({
   system: systemRouter,
@@ -376,7 +379,7 @@ export const appRouter = router({
     
     // ATUALIZADO: Aceita workplaceId
     create: protectedProcedure
-      .input(z.object({ date: z.string(), type: z.string(), description: z.string().optional(), startTime: z.string().optional(), endTime: z.string().optional(), color: z.string().optional(), isShift: z.boolean().default(true), workplaceId: z.number().nullable().optional(), value: z.number().nullable().optional() }))
+      .input(z.object({ date: dateStringSchema, type: z.string(), description: z.string().optional(), startTime: z.string().optional(), endTime: z.string().optional(), color: z.string().optional(), isShift: z.boolean().default(true), workplaceId: z.number().nullable().optional(), value: z.number().nullable().optional() }))
       .mutation(async ({ input, ctx }) => {
         const effectiveUserId = await getEffectiveUserId(ctx.user);
         const eventData: any = {
@@ -404,7 +407,7 @@ export const appRouter = router({
     // ATUALIZADO: Aceita workplaceId no Lote
     createMany: protectedProcedure
       .input(z.array(z.object({ 
-        date: z.string(), 
+        date: dateStringSchema, 
         type: z.string(), 
         description: z.string().optional(), 
         startTime: z.string().optional(),
@@ -440,7 +443,7 @@ export const appRouter = router({
     update: protectedProcedure
       .input(z.object({ 
         id: z.number(), 
-        date: z.string().optional(), 
+        date: dateStringSchema.optional(), 
         type: z.string().optional(), 
         description: z.string().optional(), 
         startTime: z.string().optional(), 
@@ -707,22 +710,17 @@ export const appRouter = router({
     byTag: adminProcedure
       .input(z.object({ tag: z.string() }))
       .query(async ({ input, ctx }) => {
-        // Get all diary entries and filter by tag
-        const currentYear = new Date().getFullYear();
-        const entries = await db.getDiaryEntries(ctx.user.userId, `${currentYear}-01-01`, `${currentYear}-12-31`);
-        return entries.filter(e => e.tags?.includes(input.tag));
+        const wanted = input.tag.trim().toLowerCase();
+        if (!wanted) return [];
+        const entries = await db.getDiaryEntriesByUserId(ctx.user.userId);
+        return entries.filter(e => parseDiaryTags(e.tags).includes(wanted));
       }),
     
     // Get all tags used
     tags: adminProcedure.query(async ({ ctx }) => {
-      const currentYear = new Date().getFullYear();
-      const entries = await db.getDiaryEntries(ctx.user.userId, `${currentYear}-01-01`, `${currentYear}-12-31`);
+      const entries = await db.getDiaryEntriesByUserId(ctx.user.userId);
       const tags = new Set<string>();
-      entries.forEach(e => {
-        if (e.tags) {
-          e.tags.split(',').forEach(tag => tags.add(tag.trim()));
-        }
-      });
+      entries.forEach(e => parseDiaryTags(e.tags).forEach(tag => tags.add(tag)));
       return Array.from(tags);
     }),
     
