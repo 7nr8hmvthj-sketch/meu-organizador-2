@@ -1,52 +1,25 @@
 import { describe, it, expect } from "vitest";
+import { applyRhOverride } from "./financialEngine";
 
-// Test the adjustment logic independently
-describe("Workplace Adjustments Logic", () => {
-  // Simulate the adjustment calculation logic from getMonthlySummary
-  const applyAdjustments = (
-    rawHours: number,
-    hourlyRate: number,
-    hoursAdjustment: number
-  ) => {
-    const totalHours = rawHours + hoursAdjustment;
-    const totalValue = totalHours * hourlyRate;
-    return { totalHours, totalValue };
-  };
-
-  it("should add positive adjustment to raw hours", () => {
-    const result = applyAdjustments(100, 50, 12);
-    expect(result.totalHours).toBe(112);
-    expect(result.totalValue).toBe(5600);
+describe("Workplace Adjustments Logic (applyRhOverride real)", () => {
+  it("override substitui as horas brutas", () => {
+    expect(applyRhOverride(100, 5000, 50, 112)).toEqual({ totalHours: 112, totalValue: 5600 });
   });
 
-  it("should subtract negative adjustment from raw hours", () => {
-    const result = applyAdjustments(144, 50, -12);
-    expect(result.totalHours).toBe(132);
-    expect(result.totalValue).toBe(6600);
+  it("override menor que o bruto reduz horas e valor", () => {
+    expect(applyRhOverride(144, 7200, 50, 132)).toEqual({ totalHours: 132, totalValue: 6600 });
   });
 
-  it("should handle zero adjustment", () => {
-    const result = applyAdjustments(100, 50, 0);
-    expect(result.totalHours).toBe(100);
-    expect(result.totalValue).toBe(5000);
+  it("override 0 zera o mês", () => {
+    expect(applyRhOverride(100, 5000, 50, 0)).toEqual({ totalHours: 0, totalValue: 0 });
   });
 
-  it("should handle zero raw hours with positive adjustment", () => {
-    const result = applyAdjustments(0, 50, 6);
-    expect(result.totalHours).toBe(6);
-    expect(result.totalValue).toBe(300);
+  it("sem override usa o cálculo automático", () => {
+    expect(applyRhOverride(100, 5000, 50, null)).toEqual({ totalHours: 100, totalValue: 5000 });
   });
 
-  it("should handle large negative adjustment (more than raw hours)", () => {
-    const result = applyAdjustments(10, 50, -20);
-    expect(result.totalHours).toBe(-10);
-    expect(result.totalValue).toBe(-500);
-  });
-
-  it("should handle fractional adjustments", () => {
-    const result = applyAdjustments(100, 45.5, -6.5);
-    expect(result.totalHours).toBe(93.5);
-    expect(result.totalValue).toBeCloseTo(4254.25);
+  it("override fracionado é arredondado a 2 casas no valor", () => {
+    expect(applyRhOverride(100, 4550, 45.5, 93.5)).toEqual({ totalHours: 93.5, totalValue: 4254.25 });
   });
 });
 

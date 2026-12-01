@@ -1,34 +1,26 @@
 import { describe, it, expect } from "vitest";
+import { calcShift, getCycleDateRange, getWorkedMonthYear } from "./financialEngine";
 
 // ============ UNIT TESTS FOR FINANCIAL BUSINESS RULES ============
-// Tests the calculation logic without database dependency
+// Usa o motor financeiro real (server/financialEngine.ts), sem dependência de banco
 
 const VALOR_HORA_ZN = 136;
 const VALOR_HORA_HC = 108;
 const HC_DELAY_MONTHS = 3;
 
-// Helper: calculates hours from event type
+const SHIFT_HOURS: Record<string, string> = {
+  "hc manhã": "7-13", "hc tarde": "13-19",
+  "corredor tarde": "13-19", "corredor manhã": "7-13",
+  "zona norte manhã": "7-13", "zona norte tarde": "13-19",
+  "noturno": "19-7", "apoio": "19-01",
+};
+
+// Helper: horas de um evento via motor real (com fallback para nomes de turno conhecidos)
 function calcHours(event: { type: string; description?: string; isPassed?: boolean }): number {
-  if (event.isPassed) return 0;
   const type = (event.type || "").toLowerCase();
-  const desc = (event.description || "").toLowerCase();
-  const fullText = `${type} ${desc}`;
-  const SHIFT_HOURS: Record<string, string> = {
-    "hc manhã": "7-13", "hc tarde": "13-19",
-    "corredor tarde": "13-19", "corredor manhã": "7-13",
-    "zona norte manhã": "7-13", "zona norte tarde": "13-19",
-    "noturno": "19-7", "apoio": "19-01",
-  };
-  let timeMatch = fullText.match(/(\d{1,2})-(\d{1,2})/);
-  if (!timeMatch && SHIFT_HOURS[type]) {
-    timeMatch = SHIFT_HOURS[type].match(/(\d{1,2})-(\d{1,2})/);
-  }
-  if (!timeMatch) return 0;
-  const startH = parseInt(timeMatch[1], 10);
-  const endH = parseInt(timeMatch[2], 10);
-  let diff = endH - startH;
-  if (diff < 0) diff += 24;
-  return diff;
+  const result = calcShift({ ...event, type }, 0);
+  if (result.hours > 0 || event.isPassed) return result.hours;
+  return SHIFT_HOURS[type] ? calcShift({ type: SHIFT_HOURS[type] }, 0).hours : 0;
 }
 
 // Helper: classifies event as ZN-group
@@ -46,22 +38,17 @@ function isHC(event: { type: string }): boolean {
   return t.includes("hc") || t.includes("home care");
 }
 
-// Helper: calculates ZN billing cycle dates
+// Helper: ciclo ZN 20..19 para o mês de recebimento (delay 0 → mês trabalhado = mês anterior)
 function getZNCycleDates(month: number, year: number) {
-  let znStartMonth = month - 1;
-  let znStartYear = year;
-  if (znStartMonth < 1) { znStartMonth = 12; znStartYear--; }
-  const znStartDate = `${znStartYear}-${String(znStartMonth).padStart(2, '0')}-20`;
-  const znEndDate = `${year}-${String(month).padStart(2, '0')}-19`;
-  return { znStartDate, znEndDate };
+  const { workedMonth, workedYear } = getWorkedMonthYear(month, year, 0);
+  const { startDate, endDate } = getCycleDateRange(workedMonth, workedYear, 20, 19);
+  return { znStartDate: startDate, znEndDate: endDate };
 }
 
-// Helper: calculates HC reference month (90 days delay)
+// Helper: mês de competência do HC (delay 3 → recebimento 4 meses depois do trabalhado)
 function getHCRefMonth(month: number, year: number) {
-  let hcMonth = month - HC_DELAY_MONTHS;
-  let hcYear = year;
-  while (hcMonth < 1) { hcMonth += 12; hcYear--; }
-  return { hcMonth, hcYear };
+  const { workedMonth, workedYear } = getWorkedMonthYear(month, year, HC_DELAY_MONTHS);
+  return { hcMonth: workedMonth, hcYear: workedYear };
 }
 
 describe("Financial Business Rules", () => {
@@ -147,54 +134,48 @@ describe("Financial Business Rules", () => {
     });
   });
 
-  describe("ZN Billing Cycle (cut day 19)", () => {
-    it("should calculate April cycle as March 20 to April 19", () => {
+  describe("ZN Billing Cycle (20..19, delay 0 = recebimento no mês seguinte)", () => {
+    it("should calculate April receiving cycle as February 20 to March 19", () => {
       const { znStartDate, znEndDate } = getZNCycleDates(4, 2026);
-      expect(znStartDate).toBe("2026-03-20");
-      expect(znEndDate).toBe("2026-04-19");
+      expect(znStartDate).toBe("2026-02-20");
+      expect(znEndDate).toBe("2026-03-19");
     });
 
-    it("should calculate January cycle as December 20 (previous year) to January 19", () => {
+    it("should calculate January receiving cycle as November 20 to December 19 (previous year)", () => {
       const { znStartDate, znEndDate } = getZNCycleDates(1, 2026);
-      expect(znStartDate).toBe("2025-12-20");
-      expect(znEndDate).toBe("2026-01-19");
+      expect(znStartDate).toBe("2025-11-20");
+      expect(znEndDate).toBe("2025-12-19");
     });
 
-    it("should calculate December cycle as November 20 to December 19", () => {
+    it("should calculate December receiving cycle as October 20 to November 19", () => {
       const { znStartDate, znEndDate } = getZNCycleDates(12, 2026);
-      expect(znStartDate).toBe("2026-11-20");
-      expect(znEndDate).toBe("2026-12-19");
+      expect(znStartDate).toBe("2026-10-20");
+      expect(znEndDate).toBe("2026-11-19");
     });
   });
 
-  describe("HC 90-day delay", () => {
-    it("should calculate April HC reference as January (3 months back)", () => {
+  describe("HC delay of 3 months (recebimento 4 meses após o mês trabalhado)", () => {
+    it("should calculate April HC worked month as December (previous year)", () => {
       const { hcMonth, hcYear } = getHCRefMonth(4, 2026);
-      expect(hcMonth).toBe(1);
-      expect(hcYear).toBe(2026);
-    });
-
-    it("should calculate May HC reference as February", () => {
-      const { hcMonth, hcYear } = getHCRefMonth(5, 2026);
-      expect(hcMonth).toBe(2);
-      expect(hcYear).toBe(2026);
-    });
-
-    it("should calculate January HC reference as October (previous year)", () => {
-      const { hcMonth, hcYear } = getHCRefMonth(1, 2026);
-      expect(hcMonth).toBe(10);
-      expect(hcYear).toBe(2025);
-    });
-
-    it("should calculate March HC reference as December (previous year)", () => {
-      const { hcMonth, hcYear } = getHCRefMonth(3, 2026);
       expect(hcMonth).toBe(12);
       expect(hcYear).toBe(2025);
     });
 
-    it("should calculate August HC reference as May (same year)", () => {
+    it("should calculate May HC worked month as January", () => {
+      const { hcMonth, hcYear } = getHCRefMonth(5, 2026);
+      expect(hcMonth).toBe(1);
+      expect(hcYear).toBe(2026);
+    });
+
+    it("should calculate January HC worked month as September (previous year)", () => {
+      const { hcMonth, hcYear } = getHCRefMonth(1, 2026);
+      expect(hcMonth).toBe(9);
+      expect(hcYear).toBe(2025);
+    });
+
+    it("should calculate August HC worked month as April (same year)", () => {
       const { hcMonth, hcYear } = getHCRefMonth(8, 2026);
-      expect(hcMonth).toBe(5);
+      expect(hcMonth).toBe(4);
       expect(hcYear).toBe(2026);
     });
   });

@@ -1009,7 +1009,7 @@ export async function upsertWorkplaceAdjustment(
   workplaceId: number,
   month: number,
   year: number,
-  overrideHours: number,
+  overrideHours: number | null,
   reason: string | null
 ) {
   const db = await getDb();
@@ -1023,7 +1023,7 @@ export async function upsertWorkplaceAdjustment(
     if (existing.length > 0) {
       const updated = await db.update(monthlyAdjustments)
         .set({
-          overrideHours: String(overrideHours),
+          overrideHours: overrideHours === null ? null : String(overrideHours),
           reason,
           updatedAt: new Date(),
         })
@@ -1037,7 +1037,7 @@ export async function upsertWorkplaceAdjustment(
           workplaceId,
           month,
           year,
-          overrideHours: String(overrideHours),
+          overrideHours: overrideHours === null ? null : String(overrideHours),
           reason,
         } as any)
         .returning();

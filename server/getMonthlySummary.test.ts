@@ -3,49 +3,7 @@
  * Cobre as 3 prioridades: valor salvo, startTime/endTime, regex no texto
  */
 import { describe, it, expect } from "vitest";
-
-// ─── Funções auxiliares replicadas aqui para teste isolado ───────────────────
-
-const parseHoursFromText = (text: string): number => {
-  if (!text) return 0;
-  if (/\b(7-19|07-19|19-7|19-07)\b/.test(text)) return 12;
-  if (/\b(7-13|07-13|13-19|13-7)\b/.test(text)) return 6;
-  const m = text.match(/\b(\d{1,2})-(\d{1,2})\b/);
-  if (m) {
-    let diff = parseInt(m[2], 10) - parseInt(m[1], 10);
-    if (diff < 0) diff += 24;
-    return diff;
-  }
-  return 0;
-};
-
-const parseHoursFromTimes = (startTime?: string | null, endTime?: string | null): number => {
-  if (!startTime || !endTime) return 0;
-  const s = startTime.match(/(\d{1,2}):(\d{2})/);
-  const e = endTime.match(/(\d{1,2}):(\d{2})/);
-  if (!s || !e) return 0;
-  let diff = parseInt(e[1], 10) - parseInt(s[1], 10);
-  if (diff < 0) diff += 24;
-  return diff;
-};
-
-const calcShift = (event: any, hourlyRate: number): { hours: number; value: number } => {
-  if (event.isCancelled) return { hours: 0, value: 0 };
-
-  const savedValue = event.value ? parseFloat(String(event.value)) : 0;
-  if (savedValue > 0) return { hours: 0, value: savedValue };
-
-  const hoursFromTime = parseHoursFromTimes(event.startTime, event.endTime);
-  if (hoursFromTime > 0) return { hours: hoursFromTime, value: hoursFromTime * hourlyRate };
-
-  const textToSearch = `${event.type ?? ""} ${event.description ?? ""}`;
-  const hoursFromText = parseHoursFromText(textToSearch);
-  if (hoursFromText > 0) return { hours: hoursFromText, value: hoursFromText * hourlyRate };
-
-  return { hours: 0, value: 0 };
-};
-
-// ─── Testes ──────────────────────────────────────────────────────────────────
+import { calcShift, parseHoursFromText, parseHoursFromTimes } from "./financialEngine";
 
 describe("parseHoursFromText", () => {
   it("detecta padrão 7-19 como 12 horas", () => {
@@ -97,7 +55,7 @@ describe("calcShift - Prioridade 1: valor salvo", () => {
     const event = { isCancelled: false, value: "350.00", startTime: "07:00", endTime: "19:00", type: "ZN 7-19" };
     const result = calcShift(event, 50);
     expect(result.value).toBe(350);
-    expect(result.hours).toBe(0);
+    expect(result.hours).toBe(12);
   });
   it("ignora value = 0 e cai para prioridade 2", () => {
     const event = { isCancelled: false, value: "0", startTime: "07:00", endTime: "13:00", type: "ZN" };
