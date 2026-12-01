@@ -21,6 +21,22 @@ import { sql, eq, and } from "drizzle-orm";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 let _client: ReturnType<typeof postgres> | null = null;
+let _tlsWarningLogged = false;
+
+function buildSslConfig(): postgres.Options<{}>["ssl"] {
+  const ca = process.env.DATABASE_SSL_CA;
+  if (ca) {
+    return { ca: ca.replace(/\\n/g, "\n"), rejectUnauthorized: true };
+  }
+  if (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === "false") {
+    if (!_tlsWarningLogged) {
+      _tlsWarningLogged = true;
+      console.warn('[Database] TLS certificate verification is DISABLED by explicit configuration (DATABASE_SSL_REJECT_UNAUTHORIZED=false).');
+    }
+    return { rejectUnauthorized: false };
+  }
+  return "require";
+}
 
 export async function getDb() {
   // Retorna instância existente — o driver postgres.js gerencia o pool internamente
@@ -36,7 +52,7 @@ export async function getDb() {
 
   try {
     _client = postgres(ENV.databaseUrl, {
-      ssl: { rejectUnauthorized: false },
+      ssl: buildSslConfig(),
       prepare: false,
       connect_timeout: 30,
       idle_timeout: 20,
@@ -222,6 +238,8 @@ export async function upsertEvent(event: InsertEvent): Promise<Event | null> {
           isCancelled: event.isCancelled,
           updatedAt: new Date(),
         },
+        // Impede sobrescrever evento pertencente a outro usuário
+        setWhere: sql`${events.userId} = ${event.userId}`,
       })
       .returning();
     return result[0] || null;
@@ -231,7 +249,7 @@ export async function upsertEvent(event: InsertEvent): Promise<Event | null> {
   }
 }
 
-export async function deleteEvent(id: number): Promise<Event[]> {
+export async function deleteEvent(id: number, userId: number): Promise<Event[]> {
   const db = await getDb();
   if (!db) {
     console.warn("[Database] Cannot delete event: database not available");
@@ -239,7 +257,7 @@ export async function deleteEvent(id: number): Promise<Event[]> {
   }
 
   try {
-    const deletedEvents = await db.delete(events).where(sql`${events.id} = ${id}`).returning();
+    const deletedEvents = await db.delete(events).where(sql`${events.id} = ${id} AND ${events.userId} = ${userId}`).returning();
     return deletedEvents as Event[];
   } catch (error) {
     console.error("[Database] Delete event failed:", error);
@@ -253,7 +271,8 @@ export async function deleteEventSeries(
   type: string,
   startTime: string | null,
   mode: 'future' | 'all',
-  referenceDate: string
+  referenceDate: string,
+  createdBy?: string
 ): Promise<Event[]> {
   const db = await getDb();
   if (!db) {
@@ -263,6 +282,10 @@ export async function deleteEventSeries(
 
   try {
     let whereCondition = sql`${events.userId} = ${userId} AND ${events.type} = ${type}`;
+
+    if (createdBy) {
+      whereCondition = sql`${whereCondition} AND ${events.createdBy} = ${createdBy}`;
+    }
     
     // Match startTime (null or specific time)
     if (startTime) {
@@ -349,7 +372,7 @@ export async function insertMedicationLog(log: InsertMedicationLog): Promise<Med
   }
 }
 
-export async function deleteMedicationLog(id: number): Promise<boolean> {
+export async function deleteMedicationLog(id: number, userId: number): Promise<boolean> {
   const db = await getDb();
   if (!db) {
     console.warn("[Database] Cannot delete medication log: database not available");
@@ -357,8 +380,11 @@ export async function deleteMedicationLog(id: number): Promise<boolean> {
   }
 
   try {
-    await db.delete(medicationLogs).where(sql`${medicationLogs.id} = ${id}`);
-    return true;
+    const result = await db
+      .delete(medicationLogs)
+      .where(sql`${medicationLogs.id} = ${id} AND ${medicationLogs.userId} = ${userId}`)
+      .returning();
+    return result.length > 0;
   } catch (error) {
     console.error("[Database] Delete medication log failed:", error);
     return false;
@@ -619,14 +645,14 @@ export async function createCategory(data: InsertCategory): Promise<Category | n
   }
 }
 
-export async function updateCategory(id: number, data: Partial<InsertCategory>): Promise<Category | null> {
+export async function updateCategory(id: number, userId: number, data: Partial<InsertCategory>): Promise<Category | null> {
   const db = await getDb();
   if (!db) return null;
   try {
     const result = await db
       .update(categories)
       .set(data)
-      .where(sql`${categories.id} = ${id}`)
+      .where(sql`${categories.id} = ${id} AND ${categories.userId} = ${userId}`)
       .returning();
     return result[0] || null;
   } catch (error) {
@@ -635,12 +661,15 @@ export async function updateCategory(id: number, data: Partial<InsertCategory>):
   }
 }
 
-export async function deleteCategory(id: number): Promise<boolean> {
+export async function deleteCategory(id: number, userId: number): Promise<boolean> {
   const db = await getDb();
   if (!db) return false;
   try {
-    await db.delete(categories).where(sql`${categories.id} = ${id}`);
-    return true;
+    const result = await db
+      .delete(categories)
+      .where(sql`${categories.id} = ${id} AND ${categories.userId} = ${userId}`)
+      .returning();
+    return result.length > 0;
   } catch (error) {
     console.error("[Database] Delete category failed:", error);
     return false;
@@ -888,43 +917,42 @@ export async function getAppUserByUsername(username: string) {
   }
 }
 
-export async function getNextAppUserId(): Promise<number> {
-  const db = await getDb();
-  if (!db) throw new Error('Falha ao gerar novo ID de usuário: banco de dados indisponível');
-  try {
-    const result = await db.execute(
-      sql`SELECT COALESCE(MAX(user_id), 0) + 1 as next_id FROM app_users`
-    );
-    const rows = (result as any).rows || (result as any);
-    const rawId = rows[0]?.next_id;
-    // PostgreSQL pode retornar string para colunas numéricas em alguns drivers
-    const nextId = typeof rawId === 'string' ? parseInt(rawId, 10) : Number(rawId);
-    if (!nextId || isNaN(nextId) || nextId <= 0) {
-      throw new Error('Falha ao gerar novo ID de usuário: resultado inválido do banco');
-    }
-    return nextId;
-  } catch (error) {
-    console.error("[Database] Error getting next user ID:", error);
-    throw error instanceof Error ? error : new Error('Falha ao gerar novo ID de usuário');
-  }
-}
-
-export async function createAppUser(data: {
+export async function createRegisteredUser(params: {
   username: string;
   passwordHash: string;
   role: string;
-  userId: number;
-}) {
+  openId: string;
+  name: string;
+  email: string;
+  loginMethod: string;
+}): Promise<{ userId: number }> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
+  // users.role só aceita user/admin; o papel real (ex.: trainer) fica em app_users.role
+  const usersRole = params.role === "admin" ? "admin" : "user";
   try {
-    await db.execute(
-      sql`INSERT INTO app_users (username, password_hash, role, user_id) 
-          VALUES (${data.username}, ${data.passwordHash}, ${data.role}, ${data.userId})`
-    );
-    return true;
+    return await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE((SELECT MAX(id) FROM users), 1), true)`
+      );
+      const inserted = await tx.execute(
+        sql`INSERT INTO users (openid, name, email, loginmethod, role, createdat, updatedat, lastsignedin)
+            VALUES (${params.openId}, ${params.name}, ${params.email}, ${params.loginMethod}, ${usersRole}, NOW(), NOW(), NOW())
+            RETURNING id`
+      );
+      const rows = (inserted as any).rows || (inserted as any);
+      const userId = Number(rows[0]?.id);
+      if (!userId || isNaN(userId)) {
+        throw new Error("Falha ao criar usuário: ID não retornado pelo banco");
+      }
+      await tx.execute(
+        sql`INSERT INTO app_users (username, password_hash, role, user_id)
+            VALUES (${params.username}, ${params.passwordHash}, ${params.role}, ${userId})`
+      );
+      return { userId };
+    });
   } catch (error) {
-    console.error("[Database] Error creating app user:", error);
+    console.error("[Database] Error creating registered user:", error);
     throw error;
   }
 }
@@ -939,33 +967,6 @@ export async function updateAppUserPassword(username: string, newPasswordHash: s
     return true;
   } catch (error) {
     console.error("[Database] Error updating password:", error);
-    throw error;
-  }
-}
-
-export async function createUserRecord(params: {
-  id: number;
-  openId: string;
-  name: string;
-  email: string;
-  loginMethod: string;
-  role: string;
-}) {
-  const db = await getDb();
-  if (!db) throw new Error("Database not available");
-  try {
-    await db.execute(
-      sql`INSERT INTO users (id, openid, name, email, loginmethod, role, createdat, updatedat, lastsignedin)
-          VALUES (${params.id}, ${params.openId}, ${params.name}, ${params.email}, ${params.loginMethod}, ${params.role}, NOW(), NOW(), NOW())`
-    );
-    return true;
-  } catch (error: any) {
-    // Ignore duplicate key errors (user already exists)
-    if (error.message?.includes('duplicate') || error.message?.includes('unique')) {
-      console.log(`[Database] User ${params.name} already exists in users table, skipping`);
-      return true;
-    }
-    console.error("[Database] Error creating user record:", error);
     throw error;
   }
 }
@@ -1174,32 +1175,9 @@ export async function getSharedAgendaUserIds(): Promise<Set<number>> {
 // FINANCE ITEMS — Despesas PJ/PF persistidas
 // ============================================================
 
-export async function ensureFinanceItemsTable(): Promise<void> {
-  const db = await getDb();
-  if (!db) return;
-  try {
-    await db.execute(sql`
-      CREATE TABLE IF NOT EXISTS finance_items (
-        id SERIAL PRIMARY KEY,
-        user_id INTEGER NOT NULL,
-        tab VARCHAR(10) NOT NULL,
-        category VARCHAR(100) NOT NULL,
-        title VARCHAR(200) NOT NULL,
-        amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
-        is_paid BOOLEAN NOT NULL DEFAULT false,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
-  } catch (e) {
-    // Tabela já existe — ignorar
-  }
-}
-
 export async function getFinanceItems(userId: number): Promise<FinanceItem[]> {
   const db = await getDb();
   if (!db) return [];
-  await ensureFinanceItemsTable();
   try {
     const rows = await db.execute(
       sql`SELECT id, user_id, tab, category, title, amount::text as amount, is_paid, created_at, updated_at
@@ -1229,7 +1207,6 @@ export async function upsertFinanceItem(
 ): Promise<FinanceItem | null> {
   const db = await getDb();
   if (!db) return null;
-  await ensureFinanceItemsTable();
   try {
     if (data.id) {
       // UPDATE
@@ -1281,70 +1258,5 @@ export async function deleteFinanceItem(userId: number, id: number): Promise<boo
   } catch (e) {
     console.error('[FinanceItems] deleteFinanceItem error:', e);
     return false;
-  }
-}
-
-export async function seedFinanceItems(userId: number): Promise<void> {
-  // Seed exclusivo para o admin principal (userId=1)
-  // Outros usuários não recebem dados financeiros por padrão
-  if (userId !== 1) return;
-
-  const db = await getDb();
-  if (!db) return;
-  await ensureFinanceItemsTable();
-  try {
-    const existing = await db.execute(
-      sql`SELECT COUNT(*) as cnt FROM finance_items WHERE user_id = ${userId}`
-    );
-    const rows = (existing as any).rows || (existing as any);
-    const count = Number(rows[0]?.cnt ?? rows[0]?.count ?? 0);
-    if (count > 0) return; // Já tem dados, não fazer seed
-
-    const items = [
-      // PJ
-      { tab: 'PJ', category: 'Cartao', title: 'Fatura Corporativa', amount: '696.22' },
-      { tab: 'PJ', category: 'Impostos', title: 'DAS (Atrasado)', amount: '1789.50' },
-      { tab: 'PJ', category: 'Impostos', title: 'DARF (Atrasado)', amount: '1918.63' },
-      { tab: 'PJ', category: 'Impostos', title: 'Contador', amount: '300.00' },
-      // PF
-      { tab: 'PF', category: 'Cartoes', title: 'Itaú Personnalité', amount: '12257.76' },
-      { tab: 'PF', category: 'Cartoes', title: 'Passaí', amount: '5638.82' },
-      { tab: 'PF', category: 'Moradia', title: 'Aluguel', amount: '1800.00' },
-      { tab: 'PF', category: 'Moradia', title: 'Luz', amount: '250.00' },
-      { tab: 'PF', category: 'Moradia', title: 'Água', amount: '80.00' },
-      { tab: 'PF', category: 'Moradia', title: 'Internet', amount: '120.00' },
-      { tab: 'PF', category: 'Moradia', title: 'Vivo (Atrasada)', amount: '180.00' },
-      { tab: 'PF', category: 'Moradia', title: 'Tim', amount: '60.00' },
-      { tab: 'PF', category: 'Saude', title: 'Pós-graduação', amount: '900.00' },
-      { tab: 'PF', category: 'Saude', title: 'Terapia', amount: '400.00' },
-      { tab: 'PF', category: 'Saude', title: 'Seguro de Vida', amount: '150.00' },
-      { tab: 'PF', category: 'Outros', title: 'Barba', amount: '80.00' },
-      { tab: 'PF', category: 'Outros', title: 'Gasolina', amount: '300.00' },
-    ];
-    for (const item of items) {
-      await db.execute(
-        sql`INSERT INTO finance_items (user_id, tab, category, title, amount) VALUES (${userId}, ${item.tab}, ${item.category}, ${item.title}, ${item.amount}::numeric)`
-      );
-    }
-    console.log('[FinanceItems] Seed concluído para userId:', userId);
-  } catch (e) {
-    console.error('[FinanceItems] seedFinanceItems error:', e);
-  }
-}
-
-export async function cleanupNonAdminFinanceItems(): Promise<{ success: boolean; deleted: number }> {
-  const dbConn = await getDb();
-  if (!dbConn) return { success: false, deleted: 0 };
-  await ensureFinanceItemsTable();
-  try {
-    const result = await dbConn.execute(
-      sql`DELETE FROM finance_items WHERE user_id != 1`
-    );
-    const deleted = (result as any)?.rowCount ?? (result as any)?.rows?.length ?? 0;
-    console.log(`[AdminCleanup] Deleted ${deleted} finance_items from non-admin users`);
-    return { success: true, deleted };
-  } catch (error) {
-    console.error('[AdminCleanup] Error cleaning up finance_items:', error);
-    return { success: false, deleted: 0 };
   }
 }

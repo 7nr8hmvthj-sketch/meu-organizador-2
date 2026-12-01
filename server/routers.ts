@@ -135,6 +135,13 @@ const protectedProcedure = publicProcedure.use(async ({ ctx, next }) => {
   return next({ ctx: { ...ctx, user: user as { username: string; role: string; userId: number } } });
 });
 
+const nonTrainerProcedure = protectedProcedure.use(async ({ ctx, next }) => {
+  if (ctx.user.role === "trainer") {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Acesso não permitido para este perfil." });
+  }
+  return next();
+});
+
 const adminProcedure = protectedProcedure.use(async ({ ctx, next }) => {
   if (ctx.user.role !== "admin") {
     throw new TRPCError({ code: "FORBIDDEN", message: "Apenas administradores." });
@@ -483,25 +490,14 @@ export const appRouter = router({
         // Hash da senha
         const passwordHash = await bcrypt.hash(input.password, 10);
         
-        // Gerar userId único
-        const newUserId = await db.getNextAppUserId();
-        
-        // Inserir no banco (app_users para credenciais)
-        await db.createAppUser({
+        const { userId: newUserId } = await db.createRegisteredUser({
           username: upperUsername,
           passwordHash,
           role: input.role,
-          userId: newUserId,
-        });
-        
-        // Inserir na tabela users para satisfazer FK constraints
-        await db.createUserRecord({
-          id: newUserId,
           openId: `${upperUsername.toLowerCase()}-local`,
           name: upperUsername,
           email: `${upperUsername.toLowerCase()}@local.com`,
           loginMethod: 'local',
-          role: input.role === 'admin' ? 'admin' : 'user',
         });
         
         return { success: true, username: upperUsername, userId: newUserId, role: input.role };
@@ -542,25 +538,14 @@ export const appRouter = router({
         // Hash da senha
         const passwordHash = await bcrypt.hash(input.password, 10);
         
-        // Gerar userId único
-        const newUserId = await db.getNextAppUserId();
-        
-        // Inserir no banco (app_users para credenciais)
-        await db.createAppUser({
+        const { userId: newUserId } = await db.createRegisteredUser({
           username: upperUsername,
           passwordHash,
           role: assignedRole,
-          userId: newUserId,
-        });
-        
-        // Inserir na tabela users para satisfazer FK constraints
-        await db.createUserRecord({
-          id: newUserId,
           openId: `${upperUsername.toLowerCase()}-local`,
           name: upperUsername,
           email: `${upperUsername.toLowerCase()}@local.com`,
           loginMethod: 'local',
-          role: assignedRole === 'admin' ? 'admin' : 'user',
         });
         
         // Auto-login após registro
@@ -762,20 +747,26 @@ export const appRouter = router({
         
         const effectiveUserId = await getEffectiveUserId(ctx.user);
 
-        if (ctx.user.role === "trainer") {
-          if (event.createdBy !== ctx.user.username) {
-            throw new TRPCError({ code: "FORBIDDEN", message: "Você só pode excluir treinos que você criou." });
-          }
-        } 
-        else if (ctx.user.role !== "admin" && event.userId !== effectiveUserId) {
-            throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão para deletar este evento." });
+        if (event.userId !== effectiveUserId) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Sem permissão para deletar este evento." });
+        }
+
+        if (ctx.user.role === "trainer" && event.createdBy !== ctx.user.username) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Você só pode excluir treinos que você criou." });
         }
         
         let deletedEvents = [];
         if (input.mode === 'single') {
-          deletedEvents = await db.deleteEvent(input.id);
+          deletedEvents = await db.deleteEvent(input.id, effectiveUserId);
         } else {
-          deletedEvents = await db.deleteEventSeries(effectiveUserId, event.type, event.startTime, input.mode, event.date as unknown as string);
+          deletedEvents = await db.deleteEventSeries(
+            effectiveUserId,
+            event.type,
+            event.startTime,
+            input.mode,
+            event.date as unknown as string,
+            ctx.user.role === "trainer" ? ctx.user.username : undefined
+          );
         }
 
         return deletedEvents.map(normalizeEvent);
@@ -885,7 +876,7 @@ export const appRouter = router({
       .mutation(async ({ input, ctx }) => {
         const logs = await db.getMedicationLogsByDate(ctx.user.userId, input.date);
         const log = logs.find(l => l.medicationId === input.medicationId);
-        if (log) return await db.deleteMedicationLog(log.id);
+        if (log) return await db.deleteMedicationLog(log.id, ctx.user.userId);
         return false;
       }),
 
@@ -1018,7 +1009,7 @@ export const appRouter = router({
         icon: z.string().optional(),
         sortOrder: z.number().optional(),
       }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
         const { id, ...data } = input;
         const updateData: Record<string, unknown> = {};
         if (data.name !== undefined) updateData.name = data.name;
@@ -1026,23 +1017,26 @@ export const appRouter = router({
         if (data.type !== undefined) updateData.type = data.type;
         if (data.icon !== undefined) updateData.icon = data.icon;
         if (data.sortOrder !== undefined) updateData.sortOrder = data.sortOrder;
-        const cat = await db.updateCategory(id, updateData);
-        return cat ? normalizeCategory(cat) : null;
+        const cat = await db.updateCategory(id, ctx.user.userId, updateData);
+        if (!cat) throw new TRPCError({ code: "NOT_FOUND", message: "Categoria não encontrada." });
+        return normalizeCategory(cat);
       }),
     
     delete: adminProcedure
       .input(z.object({ id: z.number() }))
-      .mutation(async ({ input }) => {
-        return await db.deleteCategory(input.id);
+      .mutation(async ({ input, ctx }) => {
+        const deleted = await db.deleteCategory(input.id, ctx.user.userId);
+        if (!deleted) throw new TRPCError({ code: "NOT_FOUND", message: "Categoria não encontrada." });
+        return true;
       }),
 
   }),
   // Workplaces - dynamic billing engine
   workplaces: router({
-    list: protectedProcedure.query(async ({ ctx }) => {
+    list: nonTrainerProcedure.query(async ({ ctx }) => {
       return await db.getWorkplaces(ctx.user.userId);
     }),
-    create: protectedProcedure
+    create: nonTrainerProcedure
       .input(z.object({
         name: z.string().min(1).max(100),
         hourlyRate: z.number().positive(),
@@ -1066,7 +1060,7 @@ export const appRouter = router({
         if (!result) throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', message: 'Failed to create workplace' });
         return result;
       }),
-    update: protectedProcedure
+    update: nonTrainerProcedure
       .input(z.object({
         id: z.number(),
         name: z.string().min(1).max(100).optional(),
@@ -1085,7 +1079,7 @@ export const appRouter = router({
         if (!result) throw new TRPCError({ code: 'NOT_FOUND', message: 'Workplace not found or unauthorized' });
         return result;
       }),
-    delete: protectedProcedure
+    delete: nonTrainerProcedure
       .input(z.object({ id: z.number() }))
       .mutation(async ({ ctx, input }) => {
         const success = await db.deleteWorkplace(input.id, ctx.user.userId);
@@ -1108,7 +1102,7 @@ export const appRouter = router({
      *   2. startTime + endTime → calcula horas, multiplica por hourlyRate
      *   3. Regex no campo type/description → detecta padrões "7-13", "7-19", etc.
      */
-    getMonthlySummary: protectedProcedure
+    getMonthlySummary: nonTrainerProcedure
       .input(z.object({ month: z.number().min(1).max(12), year: z.number() }))
       .query(async ({ ctx, input }) => {
         const { month, year } = input;
@@ -1279,7 +1273,7 @@ export const appRouter = router({
         };
       }),
 
-    saveAdjustment: protectedProcedure
+    saveAdjustment: nonTrainerProcedure
       .input(z.object({
         workplaceId: z.number(),
         month: z.number().min(1).max(12),
@@ -1302,11 +1296,11 @@ export const appRouter = router({
   }),
 
   unlinkedRates: router({
-    list: protectedProcedure.query(async ({ ctx }) => await db.getUnlinkedRates(ctx.user.userId)),
-    create: protectedProcedure
+    list: nonTrainerProcedure.query(async ({ ctx }) => await db.getUnlinkedRates(ctx.user.userId)),
+    create: nonTrainerProcedure
       .input(z.object({ name: z.string().min(1), hourlyRate: z.number().positive(), type: z.string().default('automatico') }))
       .mutation(async ({ ctx, input }) => await db.createUnlinkedRate({ userId: ctx.user.userId, name: input.name, hourlyRate: String(input.hourlyRate), type: input.type })),
-    update: protectedProcedure
+    update: nonTrainerProcedure
       .input(z.object({ id: z.number(), name: z.string().min(1).optional(), hourlyRate: z.number().positive().optional(), type: z.string().optional() }))
       .mutation(async ({ ctx, input }) => {
         const { id, ...data } = input;
@@ -1314,7 +1308,7 @@ export const appRouter = router({
         if (data.hourlyRate !== undefined) updateData.hourlyRate = String(data.hourlyRate);
         return await db.updateUnlinkedRate(id, ctx.user.userId, updateData);
       }),
-    delete: protectedProcedure
+    delete: nonTrainerProcedure
       .input(z.object({ id: z.number() }))
        .mutation(async ({ ctx, input }) => await db.deleteUnlinkedRate(input.id, ctx.user.userId)),
   }),
@@ -1322,7 +1316,7 @@ export const appRouter = router({
   // Finance Items router — Despesas PJ/PF persistidas
   financeItems: router({
     // Retorna os itens financeiros isolados por usuário com seed dinâmico
-    getItems: protectedProcedure
+    getItems: nonTrainerProcedure
       .input(z.object({ tab: z.enum(['PJ', 'PF']).optional() }))
       .query(async ({ ctx, input }) => {
         const userId = ctx.user.userId;
@@ -1348,7 +1342,7 @@ export const appRouter = router({
         return items;
       }),
     // Cria ou atualiza um item (upsert por id)
-    upsertItem: protectedProcedure
+    upsertItem: nonTrainerProcedure
       .input(z.object({
         id: z.number().optional(),
         tab: z.enum(['PJ', 'PF']),
@@ -1366,13 +1360,13 @@ export const appRouter = router({
         });
       }),
     // Alterna isPaid do item
-    togglePaid: protectedProcedure
+    togglePaid: nonTrainerProcedure
       .input(z.object({ id: z.number() }))
       .mutation(async ({ ctx, input }) => {
         return await db.toggleFinanceItemPaid(ctx.user.userId, input.id);
       }),
     // Remove um item (com proteção para itens críticos)
-    deleteItem: protectedProcedure
+    deleteItem: nonTrainerProcedure
       .input(z.object({ id: z.number() }))
       .mutation(async ({ ctx, input }) => {
         const allItems = await db.getFinanceItems(ctx.user.userId);
@@ -1394,13 +1388,6 @@ export const appRouter = router({
         
         return await db.deleteFinanceItem(ctx.user.userId, input.id);
       }),
-  }),
-
-  // Admin cleanup: remove finance_items de usuários que não são o admin principal
-  adminCleanup: router({
-    cleanupFinanceItems: adminProcedure.mutation(async () => {
-      return await db.cleanupNonAdminFinanceItems();
-    }),
   }),
 
   // User preferences router

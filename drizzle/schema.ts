@@ -239,3 +239,18 @@ export const financeItems = pgTable("finance_items", {
 });
 export type FinanceItem = typeof financeItems.$inferSelect;
 export type InsertFinanceItem = typeof financeItems.$inferInsert;
+
+/**
+ * App Users - credenciais locais (tabela já existente no PostgreSQL)
+ */
+export const appUsers = pgTable("app_users", {
+  id: serial("id").primaryKey(),
+  username: varchar("username", { length: 64 }).notNull().unique(),
+  passwordHash: text("password_hash").notNull(),
+  role: varchar("role", { length: 20 }).notNull(),
+  userId: integer("user_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+export type AppUser = typeof appUsers.$inferSelect;
+export type InsertAppUser = typeof appUsers.$inferInsert;

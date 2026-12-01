@@ -55,7 +55,7 @@ export default function WeeklyCalendarPage() {
   const { data: allEvents = [] } = trpc.events.list.useQuery();
   const { data: authData } = trpc.auth.checkSimpleAuth.useQuery();
   const { data: dbCategories = [] } = trpc.categories.list.useQuery();
-  const { data: workplaces = [] } = trpc.workplaces.list.useQuery();
+  const { data: workplaces = [] } = trpc.workplaces.list.useQuery(undefined, { enabled: authData?.user?.role !== "trainer" && Boolean(authData?.user) });
   const utils = trpc.useUtils();
 
   const currentUsername = authData?.user?.username;
