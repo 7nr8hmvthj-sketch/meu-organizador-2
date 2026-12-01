@@ -9,10 +9,17 @@ build/
 
 # Environment variables
 .env
+.env.*
+!.env.example
 .env.local
 .env.development.local
 .env.test.local
 .env.production.local
+
+# Sensitive data dumps/backups
+backup_*.json
+eventos_sobreviventes.json
+.manus/db/
 
 # IDE and editor files
 .vscode/

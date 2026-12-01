@@ -1,35 +1,39 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect } from "vitest";
 import crypto from "crypto";
+import { signCookie, verifyCookie } from "./routers";
 
-// Replicate the HMAC functions from routers.ts
-const SECRET = process.env.JWT_SECRET || "chave_super_secreta_padrao_123";
+const SECRET = process.env.JWT_SECRET || "test-only-hmac-secret-do-not-use-in-production";
 
-function signCookie(data: any) {
+function forgeCookie(data: any) {
   const payload = Buffer.from(JSON.stringify(data)).toString("base64");
-  const signature = crypto
-    .createHmac("sha256", SECRET)
-    .update(payload)
-    .digest("hex");
+  const signature = crypto.createHmac("sha256", SECRET).update(payload).digest("hex");
   return `${payload}.${signature}`;
 }
 
-function verifyCookie(cookieValue: string) {
-  try {
-    const decoded = decodeURIComponent(cookieValue);
-    const [payload, signature] = decoded.split(".");
-    if (!payload || !signature) return null;
+describe("HMAC Cookie Expiration", () => {
+  it("should set a ~30 day exp when signing", () => {
+    const verified = verifyCookie(signCookie({ username: "USER" }));
+    const thirtyDays = 30 * 24 * 60 * 60 * 1000;
+    expect(verified.exp).toBeGreaterThan(Date.now() + thirtyDays - 5000);
+    expect(verified.exp).toBeLessThanOrEqual(Date.now() + thirtyDays);
+  });
 
-    const expectedSignature = crypto
-      .createHmac("sha256", SECRET)
-      .update(payload)
-      .digest("hex");
-    if (signature !== expectedSignature) return null;
+  it("should reject a validly signed token without exp", () => {
+    expect(verifyCookie(forgeCookie({ username: "USER", role: "admin", userId: 1 }))).toBeNull();
+  });
 
-    return JSON.parse(Buffer.from(payload, "base64").toString("utf8"));
-  } catch {
-    return null;
-  }
-}
+  it("should reject a validly signed expired token", () => {
+    expect(
+      verifyCookie(forgeCookie({ username: "USER", role: "admin", userId: 1, exp: Date.now() - 1000 }))
+    ).toBeNull();
+  });
+
+  it("should accept a validly signed non-expired token", () => {
+    expect(
+      verifyCookie(forgeCookie({ username: "USER", role: "admin", userId: 1, exp: Date.now() + 60_000 }))
+    ).not.toBeNull();
+  });
+});
 
 describe("HMAC Cookie Security", () => {
   it("should sign and verify a valid cookie", () => {
@@ -38,7 +42,7 @@ describe("HMAC Cookie Security", () => {
 
     expect(signed).toContain(".");
     const verified = verifyCookie(signed);
-    expect(verified).toEqual(userData);
+    expect(verified).toMatchObject(userData);
   });
 
   it("should reject a tampered cookie payload", () => {
@@ -86,7 +90,7 @@ describe("HMAC Cookie Security", () => {
     const encoded = encodeURIComponent(signed);
 
     const verified = verifyCookie(encoded);
-    expect(verified).toEqual(userData);
+    expect(verified).toMatchObject(userData);
   });
 
   it("should not allow role escalation via cookie tampering", () => {

@@ -7,6 +7,7 @@ import { registerOAuthRoutes } from "./oauth";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
+import { validateSecurityEnv } from "./env";
 
 const CAPACITOR_ORIGIN = "capacitor://localhost";
 
@@ -54,6 +55,7 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 }
 
 async function startServer() {
+  validateSecurityEnv();
   const app = express();
   const server = createServer(app);
   app.use(allowCapacitorCors);
@@ -89,4 +91,7 @@ async function startServer() {
   });
 }
 
-startServer().catch(console.error);
+startServer().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
