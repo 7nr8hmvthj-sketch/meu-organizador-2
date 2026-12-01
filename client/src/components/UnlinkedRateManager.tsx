@@ -46,7 +46,7 @@ export function UnlinkedRateManager({
   });
 
   const utils = trpc.useUtils();
-  const { data: rates, isLoading } = trpc.unlinkedRates.list.useQuery();
+  const { data: rates, isLoading } = trpc.unlinkedRates.list.useQuery(undefined, { enabled: open });
 
   const createMutation = trpc.unlinkedRates.create.useMutation({
     onSuccess: () => {

@@ -68,7 +68,7 @@ describe('Categories API', () => {
       const updatedCategory = { id: 1, name: 'HC 7-13 Updated', color: 'text-red-700 bg-red-50', type: 'plantao', icon: 'Hospital', isdefault: true, sortorder: 1, createdat: new Date() };
       (db.updateCategory as any).mockResolvedValue(updatedCategory);
       
-      const result = await db.updateCategory(1, { name: 'HC 7-13 Updated' });
+      const result = await db.updateCategory(1, 1, { name: 'HC 7-13 Updated' });
       expect(result).not.toBeNull();
       expect(result!.name).toBe('HC 7-13 Updated');
     });
@@ -76,7 +76,7 @@ describe('Categories API', () => {
     it('should return null when category not found', async () => {
       (db.updateCategory as any).mockResolvedValue(null);
       
-      const result = await db.updateCategory(999, { name: 'Nonexistent' });
+      const result = await db.updateCategory(999, 1, { name: 'Nonexistent' });
       expect(result).toBeNull();
     });
   });
@@ -85,14 +85,14 @@ describe('Categories API', () => {
     it('should delete a category and return true', async () => {
       (db.deleteCategory as any).mockResolvedValue(true);
       
-      const result = await db.deleteCategory(1);
+      const result = await db.deleteCategory(1, 1);
       expect(result).toBe(true);
     });
 
     it('should return false when delete fails', async () => {
       (db.deleteCategory as any).mockResolvedValue(false);
       
-      const result = await db.deleteCategory(999);
+      const result = await db.deleteCategory(999, 1);
       expect(result).toBe(false);
     });
   });
