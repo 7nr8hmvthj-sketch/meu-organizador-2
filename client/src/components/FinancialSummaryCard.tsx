@@ -5,9 +5,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { ChevronLeft, ChevronRight, Briefcase, AlertTriangle, TrendingUp, Clock, Pencil } from "lucide-react";
+import { ChevronLeft, ChevronRight, Briefcase, AlertTriangle, TrendingUp, Clock, Pencil, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import WorkplaceManager from "@/components/WorkplaceManager";
+import type { inferRouterOutputs } from "@trpc/server";
+import type { AppRouter } from "../../../server/routers";
+
+type MonthlySummary = inferRouterOutputs<AppRouter>["workplaces"]["getMonthlySummary"];
+type WorkplaceRow = MonthlySummary["workplacesSummary"][number];
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -39,43 +44,63 @@ export function FinancialSummaryCard() {
   const [overrideHoursInput, setOverrideHoursInput] = useState("");
   const [adjReason, setAdjReason] = useState("");
 
-  // ─── Query: resumo por workplace ──────────────────────────────────────────
+  // ─── Query: resumo por workplace + avulsos ────────────────────────────────
   const utils = trpc.useUtils();
-  const { data: summaryData, isLoading: loadingSummary } =
-    trpc.workplaces.getMonthlySummary.useQuery({ month, year });
-  // Extrair o array de workplaces do objeto retornado (backend retorna { workplacesSummary, ... })
-  const summary: any[] = Array.isArray(summaryData?.workplacesSummary) ? summaryData.workplacesSummary : [];
+  const {
+    data: summaryData,
+    isLoading: loadingSummary,
+    isError: summaryError,
+    error: summaryErrorObj,
+    refetch: refetchSummary,
+    isFetching: fetchingSummary,
+  } = trpc.workplaces.getMonthlySummary.useQuery({ month, year });
+  const summary: WorkplaceRow[] = summaryData?.workplacesSummary ?? [];
+  const unlinkedSummary = summaryData?.unlinkedSummary ?? [];
 
-  // ─── Query: eventos do mês para detectar plantões sem vínculo ────────────
-  const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
-  const lastDay = new Date(year, month, 0).getDate();
-  const endDate = `${year}-${String(month).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+  // ─── Query: eventos do mês trabalhado (competência) para detectar plantões sem vínculo ──
+  const workedMonth = summaryData?.workedMonth;
+  const workedYear = summaryData?.workedYear;
+  const startDate = workedMonth && workedYear
+    ? `${workedYear}-${String(workedMonth).padStart(2, "0")}-01`
+    : "";
+  const lastDay = workedMonth && workedYear ? new Date(workedYear, workedMonth, 0).getDate() : 0;
+  const endDate = workedMonth && workedYear
+    ? `${workedYear}-${String(workedMonth).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`
+    : "";
 
-  const { data: monthEvents = [] } = trpc.events.listByDateRange.useQuery({
-    startDate,
-    endDate,
-  });
+  const { data: monthEvents = [] } = trpc.events.listByDateRange.useQuery(
+    { startDate, endDate },
+    { enabled: !!summaryData && !!startDate },
+  );
 
   // ─── Mutation: salvar override ────────────────────────────────────────────
   const saveAdjustmentMutation = trpc.workplaces.saveAdjustment.useMutation({
     onSuccess: () => {
-      utils.workplaces.getMonthlySummary.invalidate({ month, year });
+      utils.workplaces.getMonthlySummary.invalidate();
       toast.success("Total de horas atualizado com sucesso!");
       setAdjustDialogOpen(false);
     },
-    onError: () => {
-      toast.error("Erro ao salvar. Tente novamente.");
+    onError: (error) => {
+      toast.error(`Erro ao salvar: ${error.message}`);
     },
   });
 
-  // Plantões sem workplaceId vinculado
-  const unlinkedShifts = (monthEvents as any[]).filter(
-    (e) => e.isShift && !e.isCancelled && !e.workplaceId
+  // Plantões sem vínculo que não estão cobertos por nenhuma taxa de plantão avulso
+  const coveredTypes = new Set(unlinkedSummary.map((u) => u.name));
+  const unlinkedShifts = monthEvents.filter(
+    (e) =>
+      e.isShift &&
+      !e.isCancelled &&
+      !e.isPassed &&
+      !e.workplaceId &&
+      !coveredTypes.has(e.type),
   );
 
-  // ─── Totais consolidados ──────────────────────────────────────────────────
-  const totalHours = summary.reduce((acc: number, wp: any) => acc + (wp.totalHours ?? 0), 0);
-  const totalValue = summary.reduce((acc: number, wp: any) => acc + (wp.totalValue ?? 0), 0);
+  // ─── Totais consolidados (workplaces + avulsos) ───────────────────────────
+  const totalHours =
+    summary.reduce((acc, wp) => acc + (wp.totalHours ?? 0), 0) +
+    unlinkedSummary.reduce((acc, u) => acc + (u.hours ?? 0), 0);
+  const totalValue = summaryData?.totalRecebimentos ?? 0;
 
   // ─── Navegação de mês ─────────────────────────────────────────────────────
   const goToPrevMonth = () => {
@@ -91,7 +116,7 @@ export function FinancialSummaryCard() {
   const isCurrentMonth = month === today.getMonth() + 1 && year === today.getFullYear();
 
   // ─── Abrir Dialog de Override ─────────────────────────────────────────────
-  const openAdjustDialog = (wp: any) => {
+  const openAdjustDialog = (wp: WorkplaceRow) => {
     setAdjustTarget({
       workplaceId: wp.workplaceId,
       workplaceName: wp.workplaceName,
@@ -124,6 +149,22 @@ export function FinancialSummaryCard() {
       reason: adjReason.trim() || null,
     });
   };
+
+  // ─── Restaurar cálculo automático (remove o override) ─────────────────────
+  const handleRestoreAutomatic = () => {
+    if (!adjustTarget) return;
+    saveAdjustmentMutation.mutate({
+      workplaceId: adjustTarget.workplaceId,
+      month,
+      year,
+      overrideHours: null,
+      reason: null,
+    });
+  };
+
+  const hasAnyData = summary.length > 0 || unlinkedSummary.length > 0;
+  const hasActiveOverride =
+    adjustTarget?.currentOverride !== null && adjustTarget?.currentOverride !== undefined;
 
   // ─── Render ───────────────────────────────────────────────────────────────
   return (
@@ -159,12 +200,13 @@ export function FinancialSummaryCard() {
 
           {/* Alerta: plantões sem vínculo */}
           {unlinkedShifts.length > 0 && (
-            <div className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-amber-800">
+            <div className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/30 px-4 py-3 text-amber-800 dark:text-amber-200">
               <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-amber-500" />
               <p className="text-sm leading-snug">
                 <span className="font-semibold">Atenção:</span> Você possui{" "}
                 <span className="font-bold">{unlinkedShifts.length}</span>{" "}
-                {unlinkedShifts.length === 1 ? "plantão" : "plantões"} neste mês sem Local de Trabalho vinculado.
+                {unlinkedShifts.length === 1 ? "plantão" : "plantões"} em{" "}
+                {MONTH_NAMES[(workedMonth ?? month) - 1]}/{workedYear ?? year} sem Local de Trabalho vinculado.
                 {" "}Eles não estão sendo contabilizados no cálculo abaixo.
               </p>
             </div>
@@ -175,7 +217,26 @@ export function FinancialSummaryCard() {
             <div className="flex items-center justify-center py-8">
               <div className="w-6 h-6 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin" />
             </div>
-          ) : summary.length === 0 ? (
+          ) : summaryError ? (
+            <div className="rounded-lg border border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/30 px-4 py-6 text-center space-y-3">
+              <AlertTriangle className="w-8 h-8 mx-auto text-red-500" />
+              <p className="text-sm font-medium text-red-700 dark:text-red-300">
+                Não foi possível carregar o resumo financeiro.
+              </p>
+              <p className="text-xs text-red-600/80 dark:text-red-300/80">
+                {summaryErrorObj?.message}
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => refetchSummary()}
+                disabled={fetchingSummary}
+              >
+                <RefreshCw className={`w-3 h-3 mr-2 ${fetchingSummary ? "animate-spin" : ""}`} />
+                Tentar novamente
+              </Button>
+            </div>
+          ) : !hasAnyData ? (
             <div className="py-10 text-center space-y-3">
               <Briefcase className="w-10 h-10 mx-auto text-muted-foreground/30" />
               <p className="text-muted-foreground font-medium text-sm">Nenhum local de trabalho cadastrado.</p>
@@ -213,7 +274,7 @@ export function FinancialSummaryCard() {
                     </tr>
                   </thead>
                   <tbody>
-                    {summary.map((wp: any, idx: number) => (
+                    {summary.map((wp, idx) => (
                       <tr
                         key={wp.workplaceId}
                         className={`border-b border-border last:border-0 transition-colors hover:bg-muted/20 ${
@@ -234,7 +295,12 @@ export function FinancialSummaryCard() {
                                 )}
                               </span>
                             ) : (
-                              <span className="text-xs text-muted-foreground/60">—</span>
+                              <span className="text-xs text-muted-foreground/60">0h</span>
+                            )}
+                            {wp.totalHours === 0 && wp.rawHours === 0 && wp.overrideHours !== null && wp.overrideHours !== undefined && (
+                              <span className="text-xs font-medium text-blue-600 bg-blue-50 dark:bg-blue-950/40 dark:text-blue-300 rounded px-1">
+                                RH
+                              </span>
                             )}
                             <Button
                               variant="ghost"
@@ -252,16 +318,32 @@ export function FinancialSummaryCard() {
                         </td>
                       </tr>
                     ))}
+                    {unlinkedSummary.map((u) => (
+                      <tr key={`unlinked-${u.id}`} className="border-b border-border last:border-0 bg-muted/10">
+                        <td className="px-4 py-3 font-medium">
+                          {u.name}
+                          <span className="ml-2 text-[10px] rounded bg-muted px-1 py-0.5 font-semibold text-muted-foreground">
+                            Avulso
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-center tabular-nums text-muted-foreground">
+                          {u.hours > 0 ? `${u.hours}h` : "0h"}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                          {formatCurrency(u.total)}
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
 
                   {/* Linha de Total */}
                   <tfoot>
-                    <tr className="bg-emerald-50 border-t-2 border-emerald-200">
-                      <td className="px-4 py-3 font-bold text-emerald-800">Total do Mês</td>
-                      <td className="px-4 py-3 text-center font-bold text-emerald-800 tabular-nums">
-                        {totalHours > 0 ? `${totalHours}h` : "—"}
+                    <tr className="bg-emerald-50 dark:bg-emerald-950/30 border-t-2 border-emerald-200 dark:border-emerald-900">
+                      <td className="px-4 py-3 font-bold text-emerald-800 dark:text-emerald-300">Total do Mês</td>
+                      <td className="px-4 py-3 text-center font-bold text-emerald-800 dark:text-emerald-300 tabular-nums">
+                        {totalHours > 0 ? `${totalHours}h` : "0h"}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono font-bold text-emerald-800 text-base">
+                      <td className="px-4 py-3 text-right font-mono font-bold text-emerald-800 dark:text-emerald-300 text-base">
                         {formatCurrency(totalValue)}
                       </td>
                     </tr>
@@ -272,7 +354,7 @@ export function FinancialSummaryCard() {
               {/* Rodapé informativo */}
               {totalValue > 0 && (
                 <p className="text-xs text-muted-foreground text-right">
-                  * Valores calculados com base nas horas e taxas dos locais de trabalho cadastrados.
+                  * Valores calculados com base nas horas e taxas dos locais de trabalho e plantões avulsos cadastrados.
                 </p>
               )}
             </>
@@ -285,7 +367,7 @@ export function FinancialSummaryCard() {
         <DialogContent className="sm:max-w-[420px]">
           <DialogHeader>
             <DialogTitle className="text-base">
-              Total de Horas — {adjustTarget?.workplaceName}
+              Total de Horas: {adjustTarget?.workplaceName}
             </DialogTitle>
           </DialogHeader>
           <form
@@ -320,7 +402,17 @@ export function FinancialSummaryCard() {
                 onChange={(e) => setAdjReason(e.target.value)}
               />
             </div>
-            <DialogFooter>
+            <DialogFooter className="gap-2 sm:gap-0">
+              {hasActiveOverride && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={handleRestoreAutomatic}
+                  disabled={saveAdjustmentMutation.isPending}
+                >
+                  Restaurar automático
+                </Button>
+              )}
               <Button type="button" variant="outline" onClick={() => setAdjustDialogOpen(false)}>
                 Cancelar
               </Button>
