@@ -17,7 +17,7 @@ import {
   financeItems, InsertFinanceItem, FinanceItem
 } from "../drizzle/schema";
 import { ENV } from './_core/env';
-import { sql, eq, and } from "drizzle-orm";
+import { sql, eq, and, gte, lte, asc } from "drizzle-orm";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 let _client: ReturnType<typeof postgres> | null = null;
@@ -145,7 +145,7 @@ export async function getUserByOpenId(openId: string): Promise<User | null> {
   }
 }
 
-export async function getUserById(id: number): Promise<InsertUser | null> {
+export async function getUserById(id: number): Promise<User | null> {
   const db = await getDb();
   if (!db) {
     console.warn("[Database] Cannot get user: database not available");
@@ -167,11 +167,8 @@ export async function getUserById(id: number): Promise<InsertUser | null> {
 
 // ============ EVENT FUNCTIONS ============
 
-// Força meio-dia UTC para evitar bug de dia anterior por timezone
-const parseDateSafe = (dateString: string) => {
-  if (dateString.length === 10) return new Date(`${dateString}T12:00:00Z`);
-  return new Date(dateString);
-};
+// Normaliza para YYYY-MM-DD (aceita ISO completo) para comparar direto com colunas `date`
+const toDateStr = (dateString: string) => dateString.slice(0, 10);
 
 export async function getEventsByDate(userId: number, date: string): Promise<Event[]> {
   const db = await getDb();
@@ -181,13 +178,11 @@ export async function getEventsByDate(userId: number, date: string): Promise<Eve
   }
 
   try {
-    console.log(`[Database] getEventsByDate: userId=${userId}, date=${date}`);
     const result = await db
       .select()
       .from(events)
-      .where(sql`${events.userId} = ${userId} AND DATE(${events.date}) = ${date}`)
-      .orderBy(sql`${events.date} DESC`);
-    console.log(`[Database] getEventsByDate returned ${result.length} events`);
+      .where(and(eq(events.userId, userId), eq(events.date, toDateStr(date))))
+      .orderBy(sql`${events.startTime} ASC NULLS LAST`, asc(events.id));
     return result;
   } catch (error) {
     console.error("[Database] Get events by date failed:", error);
@@ -202,13 +197,15 @@ export async function getEventsByDateRange(userId: number, startDate: string, en
     throw new Error("Banco de dados indisponível");
   }
   try {
-    const start = parseDateSafe(startDate);
-    const end = parseDateSafe(endDate);
     const result = await db
       .select()
       .from(events)
-      .where(sql`${events.userId} = ${userId} AND DATE(${events.date}) >= DATE(${start.toISOString()}) AND DATE(${events.date}) <= DATE(${end.toISOString()})`)
-      .orderBy(sql`${events.date} ASC`);
+      .where(and(
+        eq(events.userId, userId),
+        gte(events.date, toDateStr(startDate)),
+        lte(events.date, toDateStr(endDate)),
+      ))
+      .orderBy(asc(events.date), asc(events.id));
     return result;
   } catch (error) {
     console.error("[Database] Get events by date range failed:", error);
@@ -236,6 +233,11 @@ export async function upsertEvent(event: InsertEvent): Promise<Event | null> {
           isPassed: event.isPassed,
           passedReason: event.passedReason,
           isCancelled: event.isCancelled,
+          ...(event.workplaceId !== undefined && { workplaceId: event.workplaceId }),
+          ...(event.value !== undefined && { value: event.value }),
+          ...(event.startTime !== undefined && { startTime: event.startTime }),
+          ...(event.endTime !== undefined && { endTime: event.endTime }),
+          ...(event.color !== undefined && { color: event.color }),
           updatedAt: new Date(),
         },
         // Impede sobrescrever evento pertencente a outro usuário
@@ -299,7 +301,7 @@ export async function deleteEventSeries(
     
     // Apply date filter based on mode
     if (mode === 'future') {
-      whereCondition = sql`${whereCondition} AND DATE(${events.date}) >= DATE(${referenceDate})`;
+      whereCondition = sql`${whereCondition} AND ${events.date} >= ${toDateStr(referenceDate)}`;
     }
     // If mode === 'all', no date filter is applied
     
@@ -324,8 +326,8 @@ export async function getMedicationsByUserId(userId: number): Promise<Medication
     const result = await db
       .select()
       .from(medications)
-      .where(sql`${medications.userId} = ${userId}`)
-      .orderBy(sql`${medications.createdAt} ASC`);
+      .where(eq(medications.userId, userId))
+      .orderBy(asc(medications.order), asc(medications.id));
     return result;
   } catch (error) {
     console.error("[Database] Get medications failed:", error);
@@ -344,7 +346,7 @@ export async function getMedicationLogsByDate(userId: number, date: string): Pro
     const result = await db
       .select()
       .from(medicationLogs)
-      .where(sql`${medicationLogs.userId} = ${userId} AND DATE(${medicationLogs.takenDate}) = ${date}`)
+      .where(sql`${medicationLogs.userId} = ${userId} AND ${medicationLogs.takenDate} = ${toDateStr(date)}`)
       .orderBy(sql`${medicationLogs.takenAt} DESC`);
     return result;
   } catch (error) {
@@ -404,7 +406,7 @@ export async function getDiaryEntry(userId: number, dateStr: string): Promise<Di
     const result = await db
       .select()
       .from(diaryEntries)
-      .where(sql`${diaryEntries.userId} = ${userId} AND DATE(${diaryEntries.date}) = ${dateStr}`)
+      .where(and(eq(diaryEntries.userId, userId), eq(diaryEntries.date, toDateStr(dateStr))))
       .limit(1);
     return result[0] || null;
   } catch (error) {
@@ -462,7 +464,11 @@ export async function getDiaryEntries(userId: number, startDate: string, endDate
     const result = await db
       .select()
       .from(diaryEntries)
-      .where(sql`${diaryEntries.userId} = ${userId} AND DATE(${diaryEntries.date}) >= ${startDate} AND DATE(${diaryEntries.date}) <= ${endDate}`)
+      .where(and(
+        eq(diaryEntries.userId, userId),
+        gte(diaryEntries.date, toDateStr(startDate)),
+        lte(diaryEntries.date, toDateStr(endDate)),
+      ))
       .orderBy(sql`${diaryEntries.date} DESC`);
     return result;
   } catch (error) {
@@ -748,7 +754,7 @@ export async function deleteDiaryEntry(userId: number, dateStr: string): Promise
   try {
     const result = await db
       .delete(diaryEntries)
-      .where(sql`${diaryEntries.userId} = ${userId} AND DATE(${diaryEntries.date}) = DATE(${dateStr})`)
+      .where(and(eq(diaryEntries.userId, userId), eq(diaryEntries.date, toDateStr(dateStr))))
       .returning();
     return result.length > 0;
   } catch (error) {
@@ -1180,14 +1186,6 @@ export async function deleteUnlinkedRate(id: number, userId: number): Promise<bo
     console.error("[Database] Delete unlinked rate failed:", error);
     return false;
   }
-}
-
-// ============ SHARED AGENDA FUNCTIONS ============
-// DEPRECATED: Esta fun\u00e7\u00e3o n\u00e3o \u00e9 mais necess\u00e1ria — a delega\u00e7\u00e3o de acesso agora \u00e9 feita
-// exclusivamente via tabela agenda_managers (consultada por getManagedUserIds).
-// Mantida como stub vazio para n\u00e3o quebrar imports existentes.
-export async function getSharedAgendaUserIds(): Promise<Set<number>> {
-  return new Set();
 }
 
 // ============================================================

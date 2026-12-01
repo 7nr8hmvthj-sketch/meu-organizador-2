@@ -1,10 +1,10 @@
-import { pgTable, serial, varchar, text, integer, boolean, timestamp, date, numeric, pgEnum } from "drizzle-orm/pg-core";
+import { pgTable, serial, varchar, text, integer, boolean, timestamp, date, numeric, pgEnum, index, unique } from "drizzle-orm/pg-core";
 
 // Define enums first
+// users.role só aceita user/admin; o papel "trainer" existe apenas em app_users.role (varchar)
 const roleEnum = pgEnum("role", ["user", "admin"]);
 const categoryEnum = pgEnum("category", ["fixed", "variable"]);
 const themeEnum = pgEnum("theme", ["light", "dark"]);
-const categoryTypeEnum = pgEnum("category_type", ["plantao", "treino", "pessoal", "saude", "outro"]);
 
 /**
  * Core user table backing auth flow.
@@ -30,8 +30,8 @@ export type InsertUser = typeof users.$inferInsert;
  */
 export const events = pgTable("events", {
   id: serial("id").primaryKey(),
-  userId: integer("userid").notNull(),
-  workplaceId: integer("workplaceid"), // <--- NOVO CAMPO: Vínculo explícito com o Local de Trabalho
+  userId: integer("userid").notNull().references(() => users.id, { onDelete: "cascade" }),
+  workplaceId: integer("workplaceid").references(() => workplaces.id, { onDelete: "set null" }), // Vínculo explícito com o Local de Trabalho
   date: date("date").notNull(),
   type: varchar("type", { length: 100 }).notNull(),
   description: text("description"),
@@ -46,7 +46,10 @@ export const events = pgTable("events", {
   createdBy: varchar("createdby", { length: 50 }),
   createdAt: timestamp("createdat", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updatedat", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [
+  index("idx_events_user_date").on(t.userId, t.date),
+  index("idx_events_user_workplace_date").on(t.userId, t.workplaceId, t.date),
+]);
 
 export type Event = typeof events.$inferSelect;
 export type InsertEvent = typeof events.$inferInsert;
@@ -56,7 +59,7 @@ export type InsertEvent = typeof events.$inferInsert;
  */
 export const expenses = pgTable("expenses", {
   id: serial("id").primaryKey(),
-  userId: integer("userid").notNull(),
+  userId: integer("userid").notNull().references(() => users.id, { onDelete: "cascade" }),
   name: varchar("name", { length: 255 }).notNull(),
   amount: numeric("amount", { precision: 10, scale: 2 }).notNull(),
   dueDay: integer("dueday").notNull(),
@@ -76,7 +79,7 @@ export type InsertExpense = typeof expenses.$inferInsert;
  */
 export const medications = pgTable("medications", {
   id: serial("id").primaryKey(),
-  userId: integer("userid").notNull(),
+  userId: integer("userid").notNull().references(() => users.id, { onDelete: "cascade" }),
   name: varchar("name", { length: 255 }).notNull(),
   time: varchar("time", { length: 50 }).notNull(),
   order: integer("order").default(0).notNull(),
@@ -91,7 +94,7 @@ export type InsertMedication = typeof medications.$inferInsert;
  */
 export const medicationLogs = pgTable("medication_logs", {
   id: serial("id").primaryKey(),
-  userId: integer("userid").notNull(),
+  userId: integer("userid").notNull().references(() => users.id, { onDelete: "cascade" }),
   medicationId: integer("medicationid").notNull(),
   takenAt: timestamp("takenat", { withTimezone: true }).defaultNow().notNull(),
   takenDate: date("takendate").notNull(),
@@ -105,7 +108,7 @@ export type InsertMedicationLog = typeof medicationLogs.$inferInsert;
  */
 export const userPreferences = pgTable("user_preferences", {
   id: serial("id").primaryKey(),
-  userId: integer("userid").notNull().unique(),
+  userId: integer("userid").notNull().unique().references(() => users.id, { onDelete: "cascade" }),
   theme: themeEnum("theme").notNull().default("light"),
   updatedAt: timestamp("updatedat", { withTimezone: true }).defaultNow().notNull(),
 });
@@ -118,14 +121,16 @@ export type InsertUserPreference = typeof userPreferences.$inferInsert;
  */
 export const diaryEntries = pgTable("diary_entries", {
   id: serial("id").primaryKey(),
-  userId: integer("userid").notNull(),
+  userId: integer("userid").notNull().references(() => users.id, { onDelete: "cascade" }),
   date: date("date").notNull(),
   title: varchar("title", { length: 255 }),
   content: text("content"),
   tags: varchar("tags", { length: 500 }),
   createdAt: timestamp("createdat", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updatedat", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [
+  unique("uq_diary_entries_user_date").on(t.userId, t.date),
+]);
 
 export type DiaryEntry = typeof diaryEntries.$inferSelect;
 export type InsertDiaryEntry = typeof diaryEntries.$inferInsert;
@@ -141,7 +146,7 @@ export const categories = pgTable("categories", {
   icon: varchar("icon", { length: 50 }),
   isDefault: boolean("isdefault").default(false).notNull(),
   sortOrder: integer("sortorder").default(0).notNull(),
-  userId: integer("userid"),  // null = global, number = user-specific custom category
+  userId: integer("userid").references(() => users.id, { onDelete: "cascade" }),  // null = global, number = user-specific custom category
   createdAt: timestamp("createdat", { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -154,7 +159,7 @@ export type InsertCategory = typeof categories.$inferInsert;
  */
 export const monthlyAdjustments = pgTable("monthly_adjustments", {
   id: serial("id").primaryKey(),
-  userId: integer("userid").notNull(),
+  userId: integer("userid").notNull().references(() => users.id, { onDelete: "cascade" }),
   workplaceId: integer("workplaceid"),
   month: integer("month").notNull(),
   year: integer("year").notNull(),
@@ -163,7 +168,9 @@ export const monthlyAdjustments = pgTable("monthly_adjustments", {
   rhHoursZN: numeric("rhhourszn", { precision: 10, scale: 2 }),
   rhHoursHC: numeric("rhhourshc", { precision: 10, scale: 2 }),
   updatedAt: timestamp("updatedat", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [
+  unique("uq_monthly_adjustments_user_workplace_year_month").on(t.userId, t.workplaceId, t.year, t.month),
+]);
 
 export type MonthlyAdjustment = typeof monthlyAdjustments.$inferSelect;
 export type InsertMonthlyAdjustment = typeof monthlyAdjustments.$inferInsert;
@@ -177,7 +184,9 @@ export const agendaManagers = pgTable("agenda_managers", {
   userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   ownerId: integer("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   createdAt: timestamp("createdat", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [
+  unique("uq_agenda_managers_user_owner").on(t.userId, t.ownerId),
+]);
 
 export type AgendaManager = typeof agendaManagers.$inferSelect;
 export type InsertAgendaManager = typeof agendaManagers.$inferInsert;
@@ -189,7 +198,7 @@ export type InsertAgendaManager = typeof agendaManagers.$inferInsert;
  */
 export const workplaces = pgTable("workplaces", {
   id: serial("id").primaryKey(),
-  userId: integer("userid").notNull(),
+  userId: integer("userid").notNull().references(() => users.id, { onDelete: "cascade" }),
   name: varchar("name", { length: 100 }).notNull(),
   hourlyRate: numeric("hourlyrate", { precision: 10, scale: 2 }).notNull(),
   cycleStartDay: integer("cyclestartday").notNull().default(1),
@@ -210,7 +219,7 @@ export type InsertWorkplace = typeof workplaces.$inferInsert;
  */
 export const unlinkedRates = pgTable("unlinked_rates", {
   id: serial("id").primaryKey(),
-  userId: integer("user_id").notNull(),
+  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   name: varchar("name", { length: 100 }).notNull(),
   hourlyRate: numeric("hourly_rate", { precision: 10, scale: 2 }).notNull(),
   type: varchar("type", { length: 20 }).notNull().default('automatico'),
@@ -228,7 +237,7 @@ export type InsertUnlinkedRate = typeof unlinkedRates.$inferInsert;
  */
 export const financeItems = pgTable("finance_items", {
   id: serial("id").primaryKey(),
-  userId: integer("user_id").notNull(),
+  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   tab: varchar("tab", { length: 10 }).notNull(), // 'PJ' ou 'PF'
   category: varchar("category", { length: 100 }).notNull(), // ex: 'Impostos', 'Moradia', 'Cartoes'
   title: varchar("title", { length: 200 }).notNull(), // ex: 'DAS', 'Luz', 'Itaú Personnalité'
@@ -248,7 +257,7 @@ export const appUsers = pgTable("app_users", {
   username: varchar("username", { length: 64 }).notNull().unique(),
   passwordHash: text("password_hash").notNull(),
   role: varchar("role", { length: 20 }).notNull(),
-  userId: integer("user_id").notNull(),
+  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
