@@ -10,22 +10,54 @@ import { sql } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 
-// --- MOTOR DE SEGURANÇA (HMAC) ---
-const SECRET = process.env.JWT_SECRET || "chave_super_secreta_padrao_123";
+import { ENV } from "./_core/env";
 
-function signCookie(data: any) {
-  const payload = Buffer.from(JSON.stringify(data)).toString('base64');
-  const signature = crypto.createHmac('sha256', SECRET).update(payload).digest('hex');
+// --- MOTOR DE SEGURANÇA (HMAC) ---
+const TEST_SECRET = "test-only-hmac-secret-do-not-use-in-production";
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function getSecret(): string {
+  const secret = ENV.cookieSecret || process.env.JWT_SECRET || "";
+  if (secret) return secret;
+  if (process.env.NODE_ENV === "test") return TEST_SECRET;
+  throw new Error("[Security] JWT_SECRET não configurado");
+}
+
+export function signCookie(data: any) {
+  const payload = Buffer.from(JSON.stringify({ ...data, exp: Date.now() + SESSION_TTL_MS })).toString('base64');
+  const signature = crypto.createHmac('sha256', getSecret()).update(payload).digest('hex');
   return `${payload}.${signature}`; 
 }
 
-function verifyCookie(cookieValue: string) {
+// --- RATE LIMIT EM MEMÓRIA (rotas de autenticação) ---
+const AUTH_RATE_LIMIT_MAX = 10;
+const AUTH_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkAuthRateLimit(ip: string | undefined, username: string) {
+  const now = Date.now();
+  for (const [k, v] of authAttempts) {
+    if (v.resetAt <= now) authAttempts.delete(k);
+  }
+  const key = `${ip ?? "unknown"}:${username.toLowerCase()}`;
+  const entry = authAttempts.get(key);
+  if (!entry) {
+    authAttempts.set(key, { count: 1, resetAt: now + AUTH_RATE_LIMIT_WINDOW_MS });
+    return;
+  }
+  entry.count++;
+  if (entry.count > AUTH_RATE_LIMIT_MAX) {
+    throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Muitas tentativas. Tente novamente mais tarde." });
+  }
+}
+
+export function verifyCookie(cookieValue: string) {
   try {
     const decoded = decodeURIComponent(cookieValue);
     const [payload, signature] = decoded.split('.');
     if (!payload || !signature) return null;
     
-    const expectedSignature = crypto.createHmac('sha256', SECRET).update(payload).digest('hex');
+    const expectedSignature = crypto.createHmac('sha256', getSecret()).update(payload).digest('hex');
     
     // Guard clause: buffers devem ter o mesmo length para timingSafeEqual não lançar erro
     const sigBuffer = Buffer.from(signature, 'hex');
@@ -34,7 +66,9 @@ function verifyCookie(cookieValue: string) {
     
     if (!crypto.timingSafeEqual(sigBuffer, expectedBuffer)) return null;
     
-    return JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
+    const parsed = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
+    if (typeof parsed.exp !== "number" || Date.now() >= parsed.exp) return null;
+    return parsed;
   } catch {
     return null; 
   }
@@ -409,6 +443,7 @@ export const appRouter = router({
       .input(z.object({ username: z.string(), password: z.string() }))
       .mutation(async ({ input, ctx }) => {
         const upperUsername = input.username.toUpperCase();
+        checkAuthRateLimit(ctx.req.ip, input.username);
         try {
           const dbUser = await db.getAppUserByUsername(upperUsername);
           if (dbUser) {
@@ -433,7 +468,7 @@ export const appRouter = router({
     createUser: adminProcedure
       .input(z.object({
         username: z.string().min(2).max(64),
-        password: z.string().min(3).max(128),
+        password: z.string().min(8).max(128),
         role: z.enum(["admin", "trainer", "user"]),
       }))
       .mutation(async ({ input }) => {
@@ -476,20 +511,22 @@ export const appRouter = router({
     registerWithCode: publicProcedure
       .input(z.object({
         username: z.string().min(2).max(64),
-        password: z.string().min(3).max(128),
+        password: z.string().min(8).max(128),
         inviteCode: z.string().min(1),
       }))
       .mutation(async ({ input, ctx }) => {
-        // Códigos de convite lidos de variáveis de ambiente (fallback para os valores padrão)
-        const expectedAdminCode = (process.env.ADMIN_INVITE_CODE || 'AGENDA2026').toUpperCase();
-        const expectedTrainerCode = (process.env.TRAINER_INVITE_CODE || 'TRAINER2026').toUpperCase();
-        const VALID_INVITE_CODES: Record<string, string> = {
-          [expectedAdminCode]: "admin",
-          [expectedTrainerCode]: "trainer",
-        };
+        checkAuthRateLimit(ctx.req.ip, input.username);
+        // Códigos de convite lidos exclusivamente de variáveis de ambiente
+        const VALID_INVITE_CODES: Record<string, string> = {};
+        const adminCode = process.env.ADMIN_INVITE_CODE?.trim();
+        const trainerCode = process.env.TRAINER_INVITE_CODE?.trim();
+        if (adminCode) VALID_INVITE_CODES[adminCode.toUpperCase()] = "admin";
+        if (trainerCode) VALID_INVITE_CODES[trainerCode.toUpperCase()] = "trainer";
         
         const codeUpper = input.inviteCode.toUpperCase();
-        const assignedRole = VALID_INVITE_CODES[codeUpper];
+        const assignedRole = Object.prototype.hasOwnProperty.call(VALID_INVITE_CODES, codeUpper)
+          ? VALID_INVITE_CODES[codeUpper]
+          : undefined;
         if (!assignedRole) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Código de convite inválido" });
         }
@@ -1294,28 +1331,8 @@ export const appRouter = router({
         const existingItems = await db.getFinanceItems(userId);
 
         if (existingItems.length === 0) {
-          if (userId === 1) {
-            // Se for o Admin Principal, injeta os dados reais de produção
-            await db.upsertFinanceItem(userId, { tab: 'PJ', category: 'Saldos', title: 'Saldo Conta Empresa', amount: '31.40' });
-            await db.upsertFinanceItem(userId, { tab: 'PJ', category: 'Cartões', title: 'Cartão Corporativo', amount: '696.22' });
-            await db.upsertFinanceItem(userId, { tab: 'PJ', category: 'Impostos', title: 'DAS (Atrasado)', amount: '1789.50' });
-            await db.upsertFinanceItem(userId, { tab: 'PJ', category: 'Impostos', title: 'DARF (Atrasado)', amount: '1918.63' });
-            await db.upsertFinanceItem(userId, { tab: 'PJ', category: 'Contabilidade', title: 'Contador', amount: '300.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Cartões', title: 'Itaú Personnalité', amount: '12257.76' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Cartões', title: 'Passaí', amount: '5638.82' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Moradia', title: 'Aluguel', amount: '1800.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Moradia', title: 'Luz', amount: '276.63' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Moradia', title: 'Água', amount: '250.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Moradia', title: 'Internet', amount: '119.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Moradia', title: 'Vivo (Atrasada)', amount: '118.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Moradia', title: 'Tim', amount: '60.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Desenvolvimento', title: 'Pós-graduação', amount: '2000.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Desenvolvimento', title: 'Terapia', amount: '760.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Desenvolvimento', title: 'Seguro de Vida', amount: '432.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Desenvolvimento', title: 'Barba', amount: '120.00' });
-            await db.upsertFinanceItem(userId, { tab: 'PF', category: 'Desenvolvimento', title: 'Gasolina', amount: '50.00' });
-          } else {
-            // Se for qualquer outro usuário da plataforma, gera o Starter Pack com saldos zerados
+          {
+            // Starter Pack com saldos zerados para qualquer usuário
             await db.upsertFinanceItem(userId, { tab: 'PJ', category: 'Saldos', title: 'Saldo Conta Empresa', amount: '0.00' });
             await db.upsertFinanceItem(userId, { tab: 'PJ', category: 'Cartões', title: 'Cartão Corporativo', amount: '0.00' });
             await db.upsertFinanceItem(userId, { tab: 'PJ', category: 'Impostos', title: 'DAS / Simples Nacional', amount: '0.00' });

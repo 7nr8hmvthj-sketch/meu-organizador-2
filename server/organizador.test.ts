@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appRouter } from "./routers";
+import { appRouter, signCookie } from "./routers";
 import type { TrpcContext } from "./_core/context";
 
 type CookieCall = {
@@ -86,15 +86,7 @@ describe("auth.checkSimpleAuth", () => {
   it("returns isAuthenticated true when cookie is present", async () => {
     const { ctx } = createMockContext();
     // Cookie now contains HMAC-signed payload
-    const userInfo = { username: "USER", role: "admin", userId: 1 };
-    const payload = Buffer.from(JSON.stringify(userInfo)).toString("base64");
-    const SECRET = process.env.JWT_SECRET || "chave_super_secreta_padrao_123";
-    const crypto = await import("crypto");
-    const signature = crypto.default
-      .createHmac("sha256", SECRET)
-      .update(payload)
-      .digest("hex");
-    const signedCookie = `${payload}.${signature}`;
+    const signedCookie = signCookie({ username: "USER", role: "admin", userId: 1 });
     ctx.req.headers.cookie = `simple_auth=${encodeURIComponent(signedCookie)}`;
     const caller = appRouter.createCaller(ctx);
 

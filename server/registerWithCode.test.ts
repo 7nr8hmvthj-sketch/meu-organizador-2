@@ -1,4 +1,57 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { TRPCError } from "@trpc/server";
+import { appRouter } from "./routers";
+import type { TrpcContext } from "./_core/context";
+
+function makeCtx(ip = "10.0.0.1"): TrpcContext {
+  return {
+    user: null,
+    req: { protocol: "https", ip, headers: { cookie: "" } } as unknown as TrpcContext["req"],
+    res: { cookie: () => {}, clearCookie: () => {} } as unknown as TrpcContext["res"],
+  };
+}
+
+describe("registerWithCode - real router validation", () => {
+  const saved = { admin: process.env.ADMIN_INVITE_CODE, trainer: process.env.TRAINER_INVITE_CODE };
+
+  beforeEach(() => {
+    delete process.env.ADMIN_INVITE_CODE;
+    delete process.env.TRAINER_INVITE_CODE;
+  });
+
+  afterEach(() => {
+    if (saved.admin === undefined) delete process.env.ADMIN_INVITE_CODE;
+    else process.env.ADMIN_INVITE_CODE = saved.admin;
+    if (saved.trainer === undefined) delete process.env.TRAINER_INVITE_CODE;
+    else process.env.TRAINER_INVITE_CODE = saved.trainer;
+  });
+
+  it("rejects legacy default codes when env vars are not configured", async () => {
+    const caller = appRouter.createCaller(makeCtx("10.0.0.2"));
+    for (const inviteCode of ["AGENDA2026", "TRAINER2026"]) {
+      await expect(
+        caller.auth.registerWithCode({ username: "newuser", password: "longenough1", inviteCode })
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    }
+  });
+
+  it("rejects passwords shorter than 8 characters", async () => {
+    const caller = appRouter.createCaller(makeCtx("10.0.0.3"));
+    await expect(
+      caller.auth.registerWithCode({ username: "newuser", password: "1234567", inviteCode: "X" })
+    ).rejects.toBeInstanceOf(TRPCError);
+  });
+
+  it("rate limits repeated attempts (max 10 per window)", async () => {
+    const caller = appRouter.createCaller(makeCtx("10.0.0.4"));
+    const attempt = () =>
+      caller.auth.registerWithCode({ username: "spammer", password: "longenough1", inviteCode: "NOPE" });
+    for (let i = 0; i < 10; i++) {
+      await expect(attempt()).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    }
+    await expect(attempt()).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS" });
+  });
+});
 
 // Test the invite code validation logic (replicated from routers.ts)
 describe("registerWithCode - Invite Code Validation", () => {
@@ -105,9 +158,9 @@ describe("registerWithCode - Input Validation", () => {
     expect("A".length >= 2).toBe(false);
   });
 
-  it("should require password min 3 chars", () => {
-    expect("abc".length >= 3).toBe(true);
-    expect("ab".length >= 3).toBe(false);
+  it("should require password min 8 chars", () => {
+    expect("12345678".length >= 8).toBe(true);
+    expect("1234567".length >= 8).toBe(false);
   });
 
   it("should require inviteCode min 1 char", () => {
