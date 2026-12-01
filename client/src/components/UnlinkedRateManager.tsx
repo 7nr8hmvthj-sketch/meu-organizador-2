@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,6 +10,16 @@ import {
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import {
   Select,
   SelectContent,
@@ -26,7 +36,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { toast } from "sonner";
-import { Trash2, Edit2, Plus } from "lucide-react";
+import { Trash2, Edit2 } from "lucide-react";
 
 interface UnlinkedRateManagerProps {
   open: boolean;
@@ -39,6 +49,7 @@ export function UnlinkedRateManager({
 }: UnlinkedRateManagerProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [deleteTargetId, setDeleteTargetId] = useState<number | null>(null);
   const [formData, setFormData] = useState({
     name: "",
     hourlyRate: "",
@@ -89,15 +100,24 @@ export function UnlinkedRateManager({
     setEditingId(null);
   };
 
+  useEffect(() => {
+    if (!open) resetForm();
+  }, [open]);
+
   const handleSubmit = () => {
-    if (!formData.name.trim() || !formData.hourlyRate) {
-      toast.error("Preencha todos os campos");
+    const rate = parseFloat(formData.hourlyRate);
+    if (!formData.name.trim()) {
+      toast.error("Informe o nome da taxa");
+      return;
+    }
+    if (Number.isNaN(rate) || rate <= 0) {
+      toast.error("O valor por hora deve ser maior que zero");
       return;
     }
 
     const payload = {
-      name: formData.name,
-      hourlyRate: parseFloat(formData.hourlyRate),
+      name: formData.name.trim(),
+      hourlyRate: rate,
       type: formData.type,
     };
 
@@ -108,10 +128,10 @@ export function UnlinkedRateManager({
     }
   };
 
-  const handleEdit = (rate: any) => {
+  const handleEdit = (rate: NonNullable<typeof rates>[number]) => {
     setFormData({
       name: rate.name,
-      hourlyRate: rate.hourlyRate.toString(),
+      hourlyRate: String(rate.hourlyRate ?? ""),
       type: rate.type,
     });
     setEditingId(rate.id);
@@ -119,9 +139,14 @@ export function UnlinkedRateManager({
   };
 
   const handleDelete = (id: number) => {
-    if (confirm("Tem certeza que deseja deletar esta taxa?")) {
-      deleteMutation.mutate({ id });
+    setDeleteTargetId(id);
+  };
+
+  const confirmDelete = () => {
+    if (deleteTargetId !== null) {
+      deleteMutation.mutate({ id: deleteTargetId });
     }
+    setDeleteTargetId(null);
   };
 
   return (
@@ -137,7 +162,7 @@ export function UnlinkedRateManager({
 
         <div className="space-y-4">
           {/* Formulário */}
-          <div className="border rounded-lg p-4 space-y-3 bg-slate-50">
+          <div className="border rounded-lg p-4 space-y-3 bg-muted/30">
             <div>
               <label className="text-sm font-medium">Nome da Taxa</label>
               <Input
@@ -155,6 +180,7 @@ export function UnlinkedRateManager({
                 <Input
                   type="number"
                   step="0.01"
+                  min="0.01"
                   placeholder="Ex: 136.00"
                   value={formData.hourlyRate}
                   onChange={(e) =>
@@ -254,6 +280,21 @@ export function UnlinkedRateManager({
           </Button>
         </DialogFooter>
       </DialogContent>
+
+      <AlertDialog open={deleteTargetId !== null} onOpenChange={(o) => { if (!o) setDeleteTargetId(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Deletar taxa de plantão?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Tem certeza que deseja deletar esta taxa? Esta ação não pode ser desfeita.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogAction onClick={confirmDelete}>Deletar</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   );
 }

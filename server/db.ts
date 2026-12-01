@@ -198,8 +198,8 @@ export async function getEventsByDate(userId: number, date: string): Promise<Eve
 export async function getEventsByDateRange(userId: number, startDate: string, endDate: string): Promise<Event[]> {
   const db = await getDb();
   if (!db) {
-    console.warn("[Database] Cannot get events: database not available");
-    return [];
+    console.error("[Database] Cannot get events: database not available");
+    throw new Error("Banco de dados indisponível");
   }
   try {
     const start = parseDateSafe(startDate);
@@ -212,7 +212,7 @@ export async function getEventsByDateRange(userId: number, startDate: string, en
     return result;
   } catch (error) {
     console.error("[Database] Get events by date range failed:", error);
-    return [];
+    throw error;
   }
 }
 
@@ -454,8 +454,8 @@ export async function upsertDiaryEntry(entry: InsertDiaryEntry): Promise<DiaryEn
 export async function getDiaryEntries(userId: number, startDate: string, endDate: string): Promise<DiaryEntry[]> {
   const db = await getDb();
   if (!db) {
-    console.warn("[Database] Cannot get diary entries: database not available");
-    return [];
+    console.error("[Database] Cannot get diary entries: database not available");
+    throw new Error("Banco de dados indisponível");
   }
 
   try {
@@ -467,7 +467,7 @@ export async function getDiaryEntries(userId: number, startDate: string, endDate
     return result;
   } catch (error) {
     console.error("[Database] Get diary entries failed:", error);
-    return [];
+    throw error;
   }
 }
 
@@ -540,8 +540,11 @@ export async function deleteExpense(id: number, userId: number): Promise<boolean
   }
 
   try {
-    await db.delete(expenses).where(sql`${expenses.id} = ${id} AND ${expenses.userId} = ${userId}`);
-    return true;
+    const result = await db
+      .delete(expenses)
+      .where(sql`${expenses.id} = ${id} AND ${expenses.userId} = ${userId}`)
+      .returning();
+    return result.length > 0;
   } catch (error) {
     console.error("[Database] Delete expense failed:", error);
     return false;
@@ -615,7 +618,10 @@ export async function getEventById(id: number): Promise<Event | null> {
 
 export async function getCategories(userId?: number): Promise<Category[]> {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) {
+    console.error("[Database] Cannot get categories: database not available");
+    throw new Error("Banco de dados indisponível");
+  }
   try {
     // Return ONLY user-specific categories (each user sees only their own)
     if (userId) {
@@ -629,7 +635,7 @@ export async function getCategories(userId?: number): Promise<Category[]> {
     return [];
   } catch (error) {
     console.error("[Database] Get categories failed:", error);
-    return [];
+    throw error;
   }
 }
 
@@ -742,8 +748,9 @@ export async function deleteDiaryEntry(userId: number, dateStr: string): Promise
   try {
     const result = await db
       .delete(diaryEntries)
-      .where(sql`${diaryEntries.userId} = ${userId} AND DATE(${diaryEntries.date}) = DATE(${dateStr})`);
-    return true;
+      .where(sql`${diaryEntries.userId} = ${userId} AND DATE(${diaryEntries.date}) = DATE(${dateStr})`)
+      .returning();
+    return result.length > 0;
   } catch (error) {
     console.error("[Database] Delete diary entry failed:", error);
     return false;
@@ -835,8 +842,11 @@ export async function deleteMedication(id: number, userId: number): Promise<bool
   const db = await getDb();
   if (!db) return false;
   try {
-    await db.delete(medications).where(sql`${medications.id} = ${id} AND ${medications.userId} = ${userId}`);
-    return true;
+    const result = await db
+      .delete(medications)
+      .where(sql`${medications.id} = ${id} AND ${medications.userId} = ${userId}`)
+      .returning();
+    return result.length > 0;
   } catch (error) {
     console.error("[Database] Delete medication failed:", error);
     return false;
@@ -961,10 +971,10 @@ export async function updateAppUserPassword(username: string, newPasswordHash: s
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   try {
-    await db.execute(
-      sql`UPDATE app_users SET password_hash = ${newPasswordHash}, updated_at = NOW() WHERE username = ${username}`
+    const rows = await db.execute(
+      sql`UPDATE app_users SET password_hash = ${newPasswordHash}, updated_at = NOW() WHERE username = ${username} RETURNING id`
     );
-    return true;
+    return (((rows as any).rows ?? rows) as unknown[]).length > 0;
   } catch (error) {
     console.error("[Database] Error updating password:", error);
     throw error;
@@ -992,7 +1002,10 @@ export async function getManagedUserIds(userId: number): Promise<number[]> {
 
 export async function getWorkplaceAdjustments(userId: number, month: number, year: number) {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) {
+    console.error("[Database] Cannot get workplace adjustments: database not available");
+    throw new Error("Banco de dados indisponível");
+  }
   try {
     const result = await db.select()
       .from(monthlyAdjustments)
@@ -1000,7 +1013,7 @@ export async function getWorkplaceAdjustments(userId: number, month: number, yea
     return result;
   } catch (error) {
     console.error("[Database] Error fetching workplace adjustments:", error);
-    return [];
+    throw error;
   }
 }
 
@@ -1053,7 +1066,10 @@ export async function upsertWorkplaceAdjustment(
 
 export async function getWorkplaces(userId: number): Promise<Workplace[]> {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) {
+    console.error("[Database] Cannot get workplaces: database not available");
+    throw new Error("Banco de dados indisponível");
+  }
   try {
     const result = await db
       .select()
@@ -1063,7 +1079,7 @@ export async function getWorkplaces(userId: number): Promise<Workplace[]> {
     return result;
   } catch (error) {
     console.error("[Database] Get workplaces failed:", error);
-    return [];
+    throw error;
   }
 }
 
@@ -1118,12 +1134,15 @@ export async function deleteWorkplace(id: number, userId: number): Promise<boole
 // ─── Unlinked Rates (Plantões Avulsos) CRUD ──────────────────────────────────
 export async function getUnlinkedRates(userId: number): Promise<UnlinkedRate[]> {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) {
+    console.error("[Database] Cannot get unlinked rates: database not available");
+    throw new Error("Banco de dados indisponível");
+  }
   try {
     return await db.select().from(unlinkedRates).where(sql`${unlinkedRates.userId} = ${userId}`).orderBy(unlinkedRates.createdAt);
   } catch (error) {
     console.error("[Database] Get unlinked rates failed:", error);
-    return [];
+    throw error;
   }
 }
 
@@ -1237,10 +1256,10 @@ export async function toggleFinanceItemPaid(userId: number, id: number): Promise
   const db = await getDb();
   if (!db) return false;
   try {
-    await db.execute(
-      sql`UPDATE finance_items SET is_paid = NOT is_paid, updated_at = NOW() WHERE id = ${id} AND user_id = ${userId}`
+    const rows = await db.execute(
+      sql`UPDATE finance_items SET is_paid = NOT is_paid, updated_at = NOW() WHERE id = ${id} AND user_id = ${userId} RETURNING id`
     );
-    return true;
+    return (((rows as any).rows ?? rows) as unknown[]).length > 0;
   } catch (e) {
     console.error('[FinanceItems] toggleFinanceItemPaid error:', e);
     return false;
@@ -1251,10 +1270,10 @@ export async function deleteFinanceItem(userId: number, id: number): Promise<boo
   const db = await getDb();
   if (!db) return false;
   try {
-    await db.execute(
-      sql`DELETE FROM finance_items WHERE id = ${id} AND user_id = ${userId}`
+    const rows = await db.execute(
+      sql`DELETE FROM finance_items WHERE id = ${id} AND user_id = ${userId} RETURNING id`
     );
-    return true;
+    return (((rows as any).rows ?? rows) as unknown[]).length > 0;
   } catch (e) {
     console.error('[FinanceItems] deleteFinanceItem error:', e);
     return false;

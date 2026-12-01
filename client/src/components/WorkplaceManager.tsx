@@ -1,6 +1,16 @@
 import { useState, useEffect } from "react";
 import { trpc } from "@/lib/trpc";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -18,6 +28,7 @@ export default function WorkplaceManager({ open, onOpenChange }: WorkplaceManage
 
   const [isEditing, setIsEditing] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
+  const [deleteTargetId, setDeleteTargetId] = useState<number | null>(null);
 
   // Form states
   const [name, setName] = useState("");
@@ -75,19 +86,44 @@ export default function WorkplaceManager({ open, onOpenChange }: WorkplaceManage
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name || hourlyRate === "" || cycleStartDay === "" || cycleEndDay === "" || paymentDelayMonths === "" || paymentDay === "" || !keywords) {
-      toast.error("Preencha todos os campos.");
+    const trimmedName = name.trim();
+    const trimmedKeywords = keywords.trim();
+    const rate = Number(hourlyRate);
+    const startDay = Number(cycleStartDay);
+    const endDay = Number(cycleEndDay);
+    const delay = Number(paymentDelayMonths);
+    const payDay = Number(paymentDay);
+
+    if (!trimmedName) {
+      toast.error("Informe o nome do local.");
+      return;
+    }
+    if (hourlyRate === "" || Number.isNaN(rate) || rate <= 0) {
+      toast.error("O valor da hora deve ser maior que zero.");
+      return;
+    }
+    if (cycleStartDay === "" || cycleEndDay === "" || [startDay, endDay].some((d) => Number.isNaN(d) || d < 1 || d > 31)) {
+      toast.error("Os dias do ciclo devem estar entre 1 e 31.");
+      return;
+    }
+    if (paymentDelayMonths === "" || Number.isNaN(delay) || delay < 0 || delay > 12) {
+      toast.error("Os meses de atraso devem estar entre 0 e 12.");
+      return;
+    }
+    if (paymentDay === "" || Number.isNaN(payDay) || payDay < 1 || payDay > 31) {
+      toast.error("O dia do pagamento deve estar entre 1 e 31.");
       return;
     }
 
     const payload = {
-      name,
-      hourlyRate: Number(hourlyRate),
-      cycleStartDay: Number(cycleStartDay),
-      cycleEndDay: Number(cycleEndDay),
-      paymentDelayMonths: Number(paymentDelayMonths),
-      paymentDay: Number(paymentDay),
-      keywords,
+      name: trimmedName,
+      hourlyRate: rate,
+      cycleStartDay: startDay,
+      cycleEndDay: endDay,
+      paymentDelayMonths: delay,
+      paymentDay: payDay,
+      // O backend exige keywords não vazio; usa o nome do local como padrão
+      keywords: trimmedKeywords || trimmedName,
     };
 
     if (isEditing && editId) {
@@ -110,9 +146,14 @@ export default function WorkplaceManager({ open, onOpenChange }: WorkplaceManage
   };
 
   const handleDelete = (id: number) => {
-    if (confirm("Tem certeza que deseja excluir este local? Todo o histórico financeiro passará a usar as regras padrão.")) {
-      deleteMutation.mutate({ id });
+    setDeleteTargetId(id);
+  };
+
+  const confirmDelete = () => {
+    if (deleteTargetId !== null) {
+      deleteMutation.mutate({ id: deleteTargetId });
     }
+    setDeleteTargetId(null);
   };
 
   return (
@@ -140,7 +181,7 @@ export default function WorkplaceManager({ open, onOpenChange }: WorkplaceManage
               ) : workplaces.length === 0 ? (
                 <div className="bg-muted/30 p-6 text-center rounded-md border border-dashed">
                   <p className="text-sm text-muted-foreground mb-2">Nenhum local cadastrado.</p>
-                  <p className="text-xs text-muted-foreground">O sistema está usando as regras antigas (ZN e HC).</p>
+                  <p className="text-xs text-muted-foreground">Cadastre um local para que o sistema calcule seus recebimentos.</p>
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -178,7 +219,7 @@ export default function WorkplaceManager({ open, onOpenChange }: WorkplaceManage
                 </div>
                 <div className="space-y-1">
                   <Label>Valor da Hora (R$)</Label>
-                  <Input type="number" step="0.01" value={hourlyRate} onChange={e => setHourlyRate(e.target.value ? Number(e.target.value) : "")} required />
+                  <Input type="number" step="0.01" min="0.01" value={hourlyRate} onChange={e => setHourlyRate(e.target.value ? Number(e.target.value) : "")} required />
                 </div>
                 
                 <div className="space-y-1">
@@ -202,10 +243,10 @@ export default function WorkplaceManager({ open, onOpenChange }: WorkplaceManage
               </div>
 
               <div className="space-y-1 pt-2">
-                <Label className="flex items-center gap-1">Palavras-Chave (Separadas por vírgula) <Info className="w-3 h-3 text-muted-foreground"/></Label>
-                <Input value={keywords} onChange={e => setKeywords(e.target.value)} placeholder="Ex: enfermaria, hc, home care" required />
+                <Label className="flex items-center gap-1">Palavras-Chave (opcional, separadas por vírgula) <Info className="w-3 h-3 text-muted-foreground"/></Label>
+                <Input value={keywords} onChange={e => setKeywords(e.target.value)} placeholder="Ex: enfermaria, hc, home care" />
                 <p className="text-[10px] text-muted-foreground leading-tight">
-                  Se um plantão contiver qualquer uma destas palavras no <b>Tipo</b> ou <b>Observação</b>, as horas serão multiplicadas pelo valor deste local.
+                  Campo opcional, apenas para referência. O cálculo vincula os plantões ao <b>Local de Trabalho selecionado no evento</b>; se deixado em branco, o nome do local será usado.
                 </p>
               </div>
 
@@ -218,6 +259,21 @@ export default function WorkplaceManager({ open, onOpenChange }: WorkplaceManage
           )}
         </div>
       </DialogContent>
+
+      <AlertDialog open={deleteTargetId !== null} onOpenChange={(o) => { if (!o) setDeleteTargetId(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Excluir local de trabalho?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Tem certeza que deseja excluir este local? Esta ação não pode ser desfeita.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogAction onClick={confirmDelete}>Excluir</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   );
 }
