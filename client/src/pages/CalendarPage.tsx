@@ -136,7 +136,6 @@ export default function CalendarPage() {
   };
 
   const { data: dbCategories = [] } = trpc.categories.list.useQuery();
-  const { data: workplaces = [] } = trpc.workplaces.list.useQuery();
   const addCustomCategoryMutation = trpc.categories.addCustom.useMutation({
     onSuccess: () => {
       utils?.categories?.list?.invalidate?.();
@@ -187,6 +186,10 @@ export default function CalendarPage() {
   const isAdmin = authData?.user?.role === "admin";
   const isMainAdmin = authData?.user?.userId === 1;
   const currentUsername = authData?.user?.username;
+
+  const { data: workplaces = [] } = trpc.workplaces.list.useQuery(undefined, {
+    enabled: Boolean(authData?.user) && !isTrainer,
+  });
 
   const currentMonthNum = currentMonth.getMonth() + 1;
   const currentYearNum = currentMonth.getFullYear();
