@@ -4,17 +4,27 @@
  * garantindo que o dia exibido corresponda ao dia percebido pelo usuário.
  */
 
-export function normalizeDateKey(dateInput: string | Date): string {
+const DATE_KEY_PREFIX = /^\d{4}-\d{2}-\d{2}/;
+
+function dateToLocalKey(date: Date): string {
+  if (Number.isNaN(date.getTime())) return "";
+  // Hora LOCAL (não UTC) para evitar troca de dia em UTC-3
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function normalizeDateKey(dateInput: string | Date | null | undefined): string {
   if (!dateInput) return "";
 
-  // String: extrai parte antes do 'T' (já é YYYY-MM-DD)
   if (typeof dateInput === "string") {
-    return dateInput.split("T")[0];
+    const trimmed = dateInput.trim();
+    // Já é YYYY-MM-DD ou ISO: mantém a parte da data sem criar Date
+    if (DATE_KEY_PREFIX.test(trimmed)) return trimmed.substring(0, 10);
+    return dateToLocalKey(new Date(trimmed));
   }
 
-  // Date object: usa hora LOCAL (não UTC) para evitar troca de dia em UTC-3
-  const year = dateInput.getFullYear();
-  const month = String(dateInput.getMonth() + 1).padStart(2, "0");
-  const day = String(dateInput.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  if (dateInput instanceof Date) return dateToLocalKey(dateInput);
+  return "";
 }

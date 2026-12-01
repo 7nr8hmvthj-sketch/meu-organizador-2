@@ -12,9 +12,25 @@ import { format, startOfWeek, addDays, addWeeks, subWeeks, isToday } from "date-
 import { ptBR } from "date-fns/locale";
 import { toast } from "sonner";
 import { normalizeDateKey } from "@/lib/dateUtils";
-import { getEventColor, getEventLabel, extractTimeFromDescription } from "@/lib/eventUtils";
+import { getEventColor, getEventLabel, getEventIndicator, extractTimeFromDescription, isShiftEvent } from "@/lib/eventUtils";
+import { ShiftDividerDialog } from "@/components/ShiftDividerDialog";
 
 // --- COMPONENT ---
+
+// Tipos globais fixos (sempre visíveis para todos)
+const GLOBAL_EVENT_TYPES = [
+  { value: "Porta", label: "Porta" },
+  { value: "Observação", label: "Observação" },
+  { value: "Enfermaria", label: "Enfermaria" },
+  { value: "Sala de Emergência", label: "Sala de Emergência" },
+  { value: "Home Care", label: "Home Care" },
+  { value: "Personalizado", label: "Personalizado" },
+];
+
+const isTrainingType = (type: string) => {
+  const t = type.toLowerCase();
+  return t.includes("musculação") || t.includes("musculacao") || t.includes("pilates");
+};
 
 export default function WeeklyCalendarPage() {
   // Começa no domingo da semana atual
@@ -36,80 +52,64 @@ export default function WeeklyCalendarPage() {
   const [startTime, setStartTime] = useState<string>("");
   const [endTime, setEndTime] = useState<string>("");
   const [isPassed, setIsPassed] = useState(false);
-  const [eventColor, setEventColor] = useState<string>("default");
+  const [eventColor, setEventColor] = useState<string | undefined>(undefined);
   const [eventValue, setEventValue] = useState<string>("");
-  // Manter para compatibilidade com editableEvents (treinos da treinadora)
-  const [trainingType, setTrainingType] = useState<string>("");
-  const [trainingTime, setTrainingTime] = useState<string>("");
-  const [trainingDescription, setTrainingDescription] = useState<string>("");
   
   const [editingEvent, setEditingEvent] = useState<{ id: number; type: string; description: string | null; createdBy?: string | null } | null>(null);
   const [eventToDelete, setEventToDelete] = useState<{ id: number; type: string } | null>(null);
 
   const [showShiftDivider, setShowShiftDivider] = useState(false);
-  const [doctorsCount, setDoctorsCount] = useState<number>(2);
-  const [dividerStartTime, setDividerStartTime] = useState("01:00");
-  const [dividerEndTime, setDividerEndTime] = useState("07:00");
-  const [dividedShifts, setDividedShifts] = useState<string[]>([]);
 
-  const { data: allEvents = [] } = trpc.events.list.useQuery();
+  const { data: rawEvents = [] } = trpc.events.list.useQuery();
   const { data: authData } = trpc.auth.checkSimpleAuth.useQuery();
   const { data: dbCategories = [] } = trpc.categories.list.useQuery();
-  const { data: workplaces = [] } = trpc.workplaces.list.useQuery(undefined, { enabled: authData?.user?.role !== "trainer" && Boolean(authData?.user) });
+  const isTrainer = authData?.user?.role === "trainer";
+  const isAdmin = authData?.user?.role === "admin";
+  const currentUsername = authData?.user?.username;
+  const { data: workplaces = [] } = trpc.workplaces.list.useQuery(undefined, { enabled: Boolean(authData?.user) && !isTrainer });
   const utils = trpc.useUtils();
 
-  const currentUsername = authData?.user?.username;
-  const isAdmin = authData?.user?.role === "admin";
-  const isTrainer = authData?.user?.role === "trainer";
-
-  // Filtro de privacidade: oculta Lembretes de trainers
+  // Filtro de privacidade: oculta Lembretes apenas de trainers (reforçado no backend)
   const events = useMemo(() => {
-    return allEvents.filter(event => {
-      if (event.type === "Lembrete" && !isAdmin) return false;
-      return true;
-    });
-  }, [allEvents, isAdmin]);
+    if (!isTrainer) return rawEvents;
+    return rawEvents.filter(event => !(event.type || "").toLowerCase().includes("lembrete"));
+  }, [rawEvents, isTrainer]);
+
+  const invalidateEvents = () => {
+    utils.events.list.invalidate();
+    utils.workplaces.getMonthlySummary.invalidate();
+  };
 
   const createEventMutation = trpc.events.create.useMutation({
     onSuccess: () => {
-      toast?.success?.("Treino adicionado!");
-      utils?.events?.list?.invalidate?.();
-      setShowAddTrainingModal?.(false);
-      resetForm?.();
+      toast.success("Evento adicionado!");
+      invalidateEvents();
+      setShowAddTrainingModal(false);
+      resetForm();
     },
     onError: (error) => toast.error(`Erro: ${error.message}`),
   });
 
   const updateEventMutation = trpc.events.update.useMutation({
     onSuccess: () => {
-      toast?.success?.("Treino atualizado!");
-      utils?.events?.list?.invalidate?.();
-      setShowEditModal?.(false);
-      setEditingEvent?.(null);
-      resetForm?.();
+      toast.success("Evento atualizado!");
+      invalidateEvents();
+      setShowEditModal(false);
+      setEditingEvent(null);
+      resetForm();
     },
-    onError: (error) => toast?.error?.(`Erro: ${error?.message}`),
+    onError: (error) => toast.error(`Erro: ${error.message}`),
   });
 
   const deleteEventMutation = trpc.events.delete.useMutation({
     onSuccess: () => {
-      toast?.success?.("Treino excluído!");
-      utils?.events?.list?.invalidate?.();
-      setShowDeleteConfirm?.(false);
-      setEventToDelete?.(null);
+      toast.success("Evento excluído!");
+      invalidateEvents();
+      setShowDeleteConfirm(false);
+      setEventToDelete(null);
     },
-    onError: (error) => toast?.error?.(`Erro: ${error?.message}`),
+    onError: (error) => toast.error(`Erro: ${error.message}`),
   });
-
-  // Tipos globais fixos (sempre visíveis para todos)
-  const GLOBAL_EVENT_TYPES = [
-    { value: "Porta", label: "Porta" },
-    { value: "Observação", label: "Observação" },
-    { value: "Enfermaria", label: "Enfermaria" },
-    { value: "Sala de Emergência", label: "Sala de Emergência" },
-    { value: "Home Care", label: "Home Care" },
-    { value: "Personalizado", label: "Personalizado" },
-  ];
 
   const EVENT_TYPES = useMemo(() => {
     const types = [...GLOBAL_EVENT_TYPES];
@@ -131,51 +131,8 @@ export default function WeeklyCalendarPage() {
     setStartTime("");
     setEndTime("");
     setIsPassed(false);
-    setEventColor("default");
+    setEventColor(undefined);
     setEventValue("");
-    setTrainingType("");
-    setTrainingTime("");
-    setTrainingDescription("");
-  };
-
-  const calculateDivision = () => {
-    if (!dividerStartTime || !dividerEndTime) {
-      toast.error("Preencha os horários");
-      return;
-    }
-    const [startH, startM] = dividerStartTime.split(':').map(Number);
-    const [endH, endM] = dividerEndTime.split(':').map(Number);
-
-    let startTotal = startH * 60 + startM;
-    let endTotal = endH * 60 + endM;
-
-    if (endTotal <= startTotal) endTotal += 24 * 60;
-
-    const diff = endTotal - startTotal;
-    const slice = Math.floor(diff / doctorsCount);
-
-    const result: string[] = [];
-    let current = startTotal;
-    for (let i = 0; i < doctorsCount; i++) {
-      const next = current + slice;
-      const sh = Math.floor((current % (24 * 60)) / 60).toString().padStart(2, '0');
-      const sm = (current % 60).toString().padStart(2, '0');
-      const eh = Math.floor((next % (24 * 60)) / 60).toString().padStart(2, '0');
-      const em = (next % 60).toString().padStart(2, '0');
-
-      const durationH = Math.floor(slice / 60);
-      const durationM = slice % 60;
-      const durationStr = durationM > 0 ? `${durationH}h${durationM}m` : `${durationH}h`;
-
-      result.push(`Médico ${i + 1}: ${sh}:${sm} às ${eh}:${em} (${durationStr})`);
-      current = next;
-    }
-    setDividedShifts(result);
-  };
-
-  const copyToClipboard = () => {
-    navigator.clipboard.writeText(dividedShifts.join('\n'));
-    toast.success("Copiado para a área de transferência!");
   };
 
   // Gera os 7 dias da semana (domingo a sábado)
@@ -213,15 +170,14 @@ export default function WeeklyCalendarPage() {
     return eventsByDate.get(dateStr) || [];
   }, [selectedDate, eventsByDate]);
 
-  // Filtra apenas treinos que a treinadora pode editar/excluir
+  // Eventos que o usuário pode editar/excluir: admin/user editam qualquer evento do dia;
+  // trainer edita apenas os treinos que ele mesmo criou
   const editableEvents = useMemo(() => {
-    return selectedDateEvents.filter(e => 
-      e.createdBy === currentUsername && 
-      (e.type.toLowerCase().includes("musculação") || 
-       e.type.toLowerCase().includes("musculacao") || 
-       e.type.toLowerCase().includes("pilates"))
-    );
-  }, [selectedDateEvents, currentUsername]);
+    if (isTrainer) {
+      return selectedDateEvents.filter(e => e.createdBy === currentUsername && isTrainingType(e.type));
+    }
+    return selectedDateEvents;
+  }, [selectedDateEvents, currentUsername, isTrainer]);
 
   const handleDayClick = (day: Date) => {
     setSelectedDate(day);
@@ -239,32 +195,31 @@ export default function WeeklyCalendarPage() {
       return;
     }
     const dateStr = format(selectedDate, 'yyyy-MM-dd');
-    setShowAddTrainingModal(false);
+    const wpId = workplaceId ? Number(workplaceId) : undefined;
     createEventMutation.mutate({
       date: dateStr,
       type,
       description: eventDescription || undefined,
       startTime: startTime || undefined,
       endTime: endTime || undefined,
-      color: eventColor !== "default" ? eventColor : undefined,
-      isShift: false,
-      workplaceId: workplaceId ? Number(workplaceId) : undefined,
+      isShift: isShiftEvent(type, wpId),
+      workplaceId: wpId,
       value: eventValue ? Number(eventValue) : undefined,
     });
-    resetForm();
   };
 
   const handleEditClick = (event: typeof editableEvents[0]) => {
     setEditingEvent(event);
-    // Preencher estados modernos
-    setEventType(event.type);
+    const knownType = EVENT_TYPES.some(t => t.value === event.type);
+    setEventType(knownType ? event.type : "Personalizado");
+    setCustomEventType(event.type);
     setEventDescription(event.description || "");
-    // Compatibilidade legada
-    setTrainingType(event.type);
-    const time = extractTimeFromDescription(event.description || "");
-    setTrainingTime(time);
-    const desc = (event.description || "").replace(event.type, "").replace(time, "").trim();
-    setTrainingDescription(desc);
+    setStartTime(event.startTime || "");
+    setEndTime(event.endTime || "");
+    setWorkplaceId(event.workplaceId ?? "");
+    setIsPassed(Boolean(event.isPassed));
+    setEventColor(event.color || undefined);
+    setEventValue(event.value && Number(event.value) > 0 ? String(event.value) : "");
     setShowAddTrainingModal(false);
     setShowEditModal(true);
   };
@@ -285,27 +240,12 @@ export default function WeeklyCalendarPage() {
       description: eventDescription || undefined,
       startTime: startTime || undefined,
       endTime: endTime || undefined,
-    });
-  };
-
-  const handleUpdateTraining = () => {
-    if (!editingEvent || !trainingType || !trainingTime) {
-      toast.error("Preencha tipo e horário.");
-      return;
-    }
-    if (!/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/.test(trainingTime)) {
-      toast.error("Horário inválido. Use formato HH:MM.");
-      return;
-    }
-
-    const description = trainingDescription 
-      ? `${trainingDescription} ${trainingTime}`
-      : trainingTime;
-
-    updateEventMutation.mutate({
-      id: editingEvent.id,
-      type: trainingType,
-      description: description,
+      color: eventColor,
+      // Desvincula o local quando nenhum é selecionado
+      workplaceId: workplaceId ? Number(workplaceId) : null,
+      value: eventValue ? Number(eventValue) : null,
+      // O backend só aceita isPassed de administradores
+      ...(isAdmin ? { isPassed } : {}),
     });
   };
 
@@ -344,10 +284,10 @@ export default function WeeklyCalendarPage() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-bold text-primary">Agenda Semanal</h1>
-          <p className="text-muted-foreground text-xs">Toque em um dia para adicionar treino</p>
+          <p className="text-muted-foreground text-xs">Toque em um dia para adicionar um evento</p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => { setShowShiftDivider(true); setDividedShifts([]); }} title="Divisor de Plantões">
+          <Button variant="outline" size="sm" onClick={() => setShowShiftDivider(true)} title="Divisor de Plantões">
             <span className="font-bold">÷ Horas</span>
           </Button>
           <Button variant="outline" size="sm" onClick={goToToday}>
@@ -401,31 +341,17 @@ export default function WeeklyCalendarPage() {
                     <p className="text-xs text-muted-foreground/50 text-center py-4">Sem eventos</p>
                   ) : (
                     dayEvents.slice(0, 4).map((e) => {
-                      // Determinar cor do indicador usando classes padrão do tailwind baseado no getEventColor
-                      const getIndicatorColor = () => {
-                        if (e.isPassed) return 'bg-gray-400';
-                        const typeLower = e.type.toLowerCase();
-                        if (typeLower.includes('natação') || typeLower.includes('natacao')) return 'bg-blue-500';
-                        if (typeLower.includes('musculação') || typeLower.includes('musculacao')) return 'bg-green-500';
-                        if (typeLower.includes('pilates')) return 'bg-purple-500';
-                        if (typeLower.includes('hc') || typeLower.includes('enfermaria')) return 'bg-red-500';
-                        if (typeLower.includes('zn') || typeLower.includes('zona norte') || typeLower.includes('porta')) return 'bg-amber-500';
-                        if (typeLower.includes('sala')) return 'bg-orange-500';
-                        if (typeLower.includes('noturno')) return 'bg-indigo-500';
-                        if (typeLower.includes('apoio')) return 'bg-pink-500';
-                        if (typeLower.includes('home care')) return 'bg-teal-500';
-                        if (typeLower.includes('observação')) return 'bg-cyan-500';
-                        return 'bg-gray-400';
-                      };
-                      
+                      const dot = getEventIndicator(e, "dot");
+
                       return (
                         <div 
                           key={e.id} 
-                          className={`text-xs px-2 py-1 rounded border-l-3 ${getEventColor(e.type, e.isPassed)} ${e.isPassed ? "line-through opacity-60" : ""}`}
+                          className={`text-xs px-2 py-1 rounded border-l-4 ${getEventColor(e.type, Boolean(e.isPassed))} ${e.isPassed ? "line-through opacity-60" : ""}`}
+                          style={dot.style ? { borderLeftColor: dot.style.backgroundColor } : undefined}
                         >
                           <div className="flex items-center gap-1.5">
-                            <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${getIndicatorColor()}`}></div>
-                            <span className="truncate font-medium">{getEventLabel(e)}</span>
+                            <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${dot.className}`} style={dot.style}></div>
+                            <span className="truncate font-medium">{getEventLabel(e, Boolean(e.startTime))}</span>
                           </div>
                         </div>
                       );
@@ -460,38 +386,20 @@ export default function WeeklyCalendarPage() {
               <p className="text-xs font-medium text-muted-foreground mb-2">Eventos neste dia:</p>
               <div className="space-y-2">
                 {selectedDateEvents.map(e => {
-                  const isTraining = e.type.toLowerCase().includes('musculação') || 
-                                     e.type.toLowerCase().includes('musculacao') || 
-                                     e.type.toLowerCase().includes('pilates');
+                  const isTraining = isTrainingType(e.type);
                   const time = extractTimeFromDescription(e.description || "");
                   const descWithoutTypeAndTime = (e.description || "")
                     .replace(e.type, '')
                     .replace(time, '')
                     .trim();
-                  
-                  // Determinar cor do indicador
-                  const getIndicatorColor = () => {
-                    if (e.isPassed) return 'bg-gray-400';
-                    const typeLower = e.type.toLowerCase();
-                    if (typeLower.includes('natação') || typeLower.includes('natacao')) return 'bg-blue-500';
-                    if (typeLower.includes('musculação') || typeLower.includes('musculacao')) return 'bg-green-500';
-                    if (typeLower.includes('pilates')) return 'bg-purple-500';
-                    if (typeLower.includes('hc') || typeLower.includes('enfermaria')) return 'bg-red-500';
-                    if (typeLower.includes('zn') || typeLower.includes('zona norte') || typeLower.includes('porta')) return 'bg-amber-500';
-                    if (typeLower.includes('sala')) return 'bg-orange-500';
-                    if (typeLower.includes('noturno')) return 'bg-indigo-500';
-                    if (typeLower.includes('apoio')) return 'bg-pink-500';
-                    if (typeLower.includes('home care')) return 'bg-teal-500';
-                    if (typeLower.includes('observação')) return 'bg-cyan-500';
-                    return 'bg-gray-400';
-                  };
+                  const dot = getEventIndicator(e, "dot");
                   
                   return (
                     <div key={e.id} className={`text-xs ${e.isPassed ? 'opacity-60' : ''}`}>
                       <div className="flex items-center gap-2">
-                        <div className={`w-2 h-2 rounded-full flex-shrink-0 ${getIndicatorColor()}`}></div>
+                        <div className={`w-2 h-2 rounded-full flex-shrink-0 ${dot.className}`} style={dot.style}></div>
                         {e.startTime && <span className="font-extrabold mr-0.5">{e.startTime}</span>}
-                        <span className={`font-medium ${e.isPassed ? 'line-through text-gray-500' : ''}`}>{getEventLabel(e)}</span>
+                        <span className={`font-medium ${e.isPassed ? 'line-through text-gray-500' : ''}`}>{getEventLabel(e, Boolean(e.startTime))}</span>
                         {isTraining && e.createdBy && (
                           <span className="text-muted-foreground">({e.createdBy})</span>
                         )}
@@ -512,7 +420,7 @@ export default function WeeklyCalendarPage() {
           {/* Treinos editáveis pela treinadora */}
           {editableEvents.length > 0 && (
             <div className="bg-green-50 dark:bg-green-900/20 rounded-md p-3 mb-2 border border-green-200 dark:border-green-800">
-              <p className="text-xs font-medium text-green-700 dark:text-green-300 mb-2">Seus treinos:</p>
+              <p className="text-xs font-medium text-green-700 dark:text-green-300 mb-2">{isTrainer ? "Seus treinos:" : "Editar eventos:"}</p>
               <div className="space-y-2">
                 {editableEvents.map(e => {
                   const time = extractTimeFromDescription(e.description || "");
@@ -526,7 +434,7 @@ export default function WeeklyCalendarPage() {
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
                           {e.startTime && <span className="font-extrabold">{e.startTime}</span>}
-                          <span className="font-medium">{getEventLabel(e)}</span>
+                          <span className="font-medium">{getEventLabel(e, Boolean(e.startTime))}</span>
                         </div>
                         <div className="flex gap-1">
                           <Button 
@@ -695,6 +603,48 @@ export default function WeeklyCalendarPage() {
               />
             </div>
 
+            {!isTrainer && (
+              <>
+                <div>
+                  <Label>Local de Trabalho (opcional)</Label>
+                  <Select
+                    value={workplaceId ? String(workplaceId) : "none"}
+                    onValueChange={(val) => setWorkplaceId(val === "none" ? "" : Number(val))}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Nenhum" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Nenhum</SelectItem>
+                      {workplaces.map((wp: any) => (
+                        <SelectItem key={wp.id} value={String(wp.id)}>
+                          {wp.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <Label>Valor (R$)</Label>
+                  <Input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={eventValue}
+                    onChange={(e) => setEventValue(e.target.value)}
+                    placeholder="0,00"
+                  />
+                </div>
+              </>
+            )}
+
+            {isAdmin && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={isPassed} onChange={(e) => setIsPassed(e.target.checked)} />
+                Marcar como passado
+              </label>
+            )}
+
             {/* Horário com botões rápidos */}
             <div className="space-y-3 w-full">
               <div className="w-full">
@@ -737,7 +687,7 @@ export default function WeeklyCalendarPage() {
             <DialogTitle>Confirmar Exclusão</DialogTitle>
           </DialogHeader>
           <p className="py-4">
-            Tem certeza que deseja excluir o treino <strong>{eventToDelete?.type}</strong>?
+            Tem certeza que deseja excluir o evento <strong>{eventToDelete?.type}</strong>?
           </p>
           <DialogFooter className="gap-2 sm:gap-0">
             <Button variant="outline" onClick={() => { setShowDeleteConfirm(false); setEventToDelete(null); }}>
@@ -750,38 +700,7 @@ export default function WeeklyCalendarPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={showShiftDivider} onOpenChange={setShowShiftDivider}>
-        <DialogContent className="max-w-[95vw] sm:max-w-md">
-          <DialogHeader><DialogTitle>Divisor de Plantões</DialogTitle></DialogHeader>
-          <div className="space-y-4 py-4">
-            <div>
-              <Label>Número de Médicos</Label>
-              <Input type="number" min="2" max="10" value={doctorsCount} onChange={e => setDoctorsCount(Number(e.target.value))} />
-            </div>
-            <div className="flex space-x-2">
-              <div className="flex-1">
-                <Label>Horário Início</Label>
-                <Input type="time" value={dividerStartTime} onChange={e => setDividerStartTime(e.target.value)} />
-              </div>
-              <div className="flex-1">
-                <Label>Horário Fim</Label>
-                <Input type="time" value={dividerEndTime} onChange={e => setDividerEndTime(e.target.value)} />
-              </div>
-            </div>
-            <Button onClick={calculateDivision} className="w-full">Calcular Divisão</Button>
-
-            {dividedShifts.length > 0 && (
-              <div className="mt-4 p-3 bg-muted rounded-md space-y-2">
-                <h4 className="font-semibold text-sm">Resultado:</h4>
-                {dividedShifts.map((shift, idx) => (
-                  <div key={idx} className="text-sm font-mono">{shift}</div>
-                ))}
-                <Button variant="outline" size="sm" onClick={copyToClipboard} className="w-full mt-2">Copiar para WhatsApp</Button>
-              </div>
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
+      <ShiftDividerDialog open={showShiftDivider} onOpenChange={setShowShiftDivider} />
     </div>
   );
 }
