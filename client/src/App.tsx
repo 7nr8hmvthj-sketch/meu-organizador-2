@@ -226,7 +226,7 @@ function AuthenticatedApp({ userRole, username, userId }: AuthenticatedAppProps)
   useEffect(() => {
     if (isRestrictedUser(userRole, username)) {
       // Bloquear acesso a rotas sensíveis
-      const restrictedPaths = ["/eventos", "/dashboard", "/financeiro", "/planilha-financeira", "/workplaces", "/medicamentos", "/diario"];
+      const restrictedPaths = ["/eventos", "/dashboard", "/financeiro", "/workplaces", "/medicamentos", "/diario"];
       if (restrictedPaths.includes(location)) {
         setLocation("/agenda");
       }
