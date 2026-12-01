@@ -3,24 +3,34 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Plus, Pencil, Trash2, ChevronLeft, ChevronRight } from "lucide-react";
 import { format, isToday, isSameMonth } from "date-fns";
 import { ptBR } from "date-fns/locale";
+import { getEventIndicator } from "@/lib/eventUtils";
+
+export interface MobileCalendarEvent {
+  id: number;
+  type: string;
+  description?: string | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  color?: string | null;
+  isPassed?: boolean | null;
+  value?: string | number | null;
+}
 
 interface MobileCalendarProps {
   currentMonth: Date;
   days: Date[];
   startDayOfWeek: number;
   selectedDate: Date | null;
-  eventsByDate: Map<string, any[]>;
-  selectedDateEvents: any[];
-  isAdmin: boolean;
+  eventsByDate: Map<string, MobileCalendarEvent[]>;
+  selectedDateEvents: MobileCalendarEvent[];
   isTrainer?: boolean;
   onDayClick: (day: Date) => void;
   onAddEvent: () => void;
-  onEditEvent: (event: any) => void;
-  onDeleteEvent: (event: any) => void;
+  onEditEvent: (event: MobileCalendarEvent) => void;
+  onDeleteEvent: (event: { id: number; type: string }) => void;
   onTodayClick: () => void;
   onPrevMonth: () => void;
   onNextMonth: () => void;
-  getEventColor: (type: string, isPassed: boolean) => string;
   normalizeDateKey: (date: Date) => string;
 }
 
@@ -31,7 +41,6 @@ export function MobileCalendar({
   selectedDate,
   eventsByDate,
   selectedDateEvents,
-  isAdmin,
   isTrainer = false,
   onDayClick,
   onAddEvent,
@@ -40,22 +49,18 @@ export function MobileCalendar({
   onTodayClick,
   onPrevMonth,
   onNextMonth,
-  getEventColor,
   normalizeDateKey,
 }: MobileCalendarProps) {
-  const extractColorBg = (colorClass: string): string => {
-    if (colorClass.includes("bg-blue")) return "bg-blue-400";
-    if (colorClass.includes("bg-green")) return "bg-green-400";
-    if (colorClass.includes("bg-purple")) return "bg-purple-400";
-    if (colorClass.includes("bg-red")) return "bg-red-400";
-    if (colorClass.includes("bg-amber")) return "bg-amber-400";
-    if (colorClass.includes("bg-orange")) return "bg-orange-400";
-    if (colorClass.includes("bg-indigo")) return "bg-indigo-400";
-    if (colorClass.includes("bg-pink")) return "bg-pink-400";
-    if (colorClass.includes("bg-cyan")) return "bg-cyan-400";
-    if (colorClass.includes("bg-teal")) return "bg-teal-400";
-    if (colorClass.includes("bg-gray")) return "bg-gray-400";
-    return "bg-slate-400";
+  const handleAddClick = () => {
+    // Sem dia selecionado, o botão "+" usa hoje
+    if (!selectedDate) onDayClick(new Date());
+    onAddEvent();
+  };
+
+  const formatValue = (value: MobileCalendarEvent["value"]): string | null => {
+    const numeric = Number(value);
+    if (value === null || value === undefined || value === "" || Number.isNaN(numeric) || numeric <= 0) return null;
+    return `R$ ${numeric.toFixed(2).replace(".", ",")}`;
   };
 
   return (
@@ -70,7 +75,7 @@ export function MobileCalendar({
             </CardTitle>
             <Button variant="ghost" size="icon" className="h-8 w-8" onClick={onNextMonth}><ChevronRight className="w-4 h-4" /></Button>
           </div>
-          <Button variant="ghost" size="icon" onClick={onAddEvent}><Plus className="w-5 h-5" /></Button>
+          <Button variant="ghost" size="icon" onClick={handleAddClick}><Plus className="w-5 h-5" /></Button>
         </div>
       </CardHeader>
 
@@ -116,13 +121,13 @@ export function MobileCalendar({
               >
                 <span>{format(day, "d")}</span>
                 <div className="flex gap-0.5 mt-0.5">
-                  {dayEvents.slice(0, 3).map((e, idx) => {
-                    const colorClass = e.color || getEventColor(e.type, e.isPassed);
-                    const bgColor = extractColorBg(colorClass);
+                  {dayEvents.slice(0, 3).map((e) => {
+                    const indicator = getEventIndicator(e, "bar");
                     return (
                       <div
-                        key={idx}
-                        className={`w-1 h-1 rounded-full ${bgColor}`}
+                        key={e.id}
+                        className={`w-1 h-1 rounded-full ${indicator.className}`}
+                        style={indicator.style}
                       />
                     );
                   })}
@@ -146,12 +151,12 @@ export function MobileCalendar({
               </p>
             ) : (
               selectedDateEvents.map((event) => {
-                const colorClass = event.color || getEventColor(event.type, event.isPassed);
-                const bgColor = extractColorBg(colorClass);
+                const indicator = getEventIndicator(event, "bar");
+                const valueLabel = formatValue(event.value);
 
                 return (
                   <div key={event.id} className="flex mb-2 shadow-sm rounded-md bg-card border overflow-hidden">
-                    <div className={`w-3 shrink-0 ${bgColor} ${event.isPassed ? "opacity-50" : ""}`}></div>
+                    <div className={`w-3 shrink-0 ${indicator.className} ${event.isPassed ? "opacity-50" : ""}`} style={indicator.style}></div>
                     <div className={`flex-1 p-3 flex justify-between items-center ${event.isPassed ? "opacity-60" : ""}`}>
                       <div className="flex-1 pr-2">
                         {event.startTime && (
@@ -166,7 +171,7 @@ export function MobileCalendar({
                         </div>
                         <div className="text-[11px] text-muted-foreground mt-0.5">
                           {event.type} {event.isPassed && "(Repassado)"}
-                          {event.value && <span className="ml-2 text-emerald-600 dark:text-emerald-400 font-semibold">R$ {Number(event.value).toFixed(2).replace('.', ',')}</span>}
+                          {valueLabel && <span className="ml-2 text-emerald-600 dark:text-emerald-400 font-semibold">{valueLabel}</span>}
                         </div>
                       </div>
                       {!isTrainer && (

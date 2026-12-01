@@ -36,14 +36,72 @@ export function getEventColor(type: string | undefined | null, isPassed: boolean
   return "text-slate-700 bg-slate-50 dark:bg-slate-900/30 dark:text-slate-300 border-slate-200";
 }
 
-// Constrói o título resumido do evento para exibição nos calendários
-export function getEventLabel(event: { type?: string; description?: string | null }): string {
+// Palavras-chave que identificam plantões (usadas para decidir isShift ao criar/editar)
+export const SHIFT_TYPES = [
+  "hc", "zn", "zona norte", "noturno", "apoio", "corredor",
+  "porta", "sala", "enfermaria", "home care", "observação", "observacao",
+];
+
+export function isShiftEvent(type: string | undefined | null, workplaceId?: number | string | null): boolean {
+  if (workplaceId) return true;
+  const typeLower = (type || "").toLowerCase();
+  return SHIFT_TYPES.some(keyword => typeLower.includes(keyword));
+}
+
+// Mapa estático de cores: classes completas para o Tailwind não purgar em produção
+const INDICATOR_COLORS: Record<string, { dot: string; bar: string }> = {
+  slate: { dot: "bg-slate-500", bar: "bg-slate-400" },
+  gray: { dot: "bg-gray-500", bar: "bg-gray-400" },
+  red: { dot: "bg-red-500", bar: "bg-red-400" },
+  orange: { dot: "bg-orange-500", bar: "bg-orange-400" },
+  amber: { dot: "bg-amber-500", bar: "bg-amber-400" },
+  yellow: { dot: "bg-yellow-500", bar: "bg-yellow-400" },
+  green: { dot: "bg-green-500", bar: "bg-green-400" },
+  teal: { dot: "bg-teal-500", bar: "bg-teal-400" },
+  cyan: { dot: "bg-cyan-500", bar: "bg-cyan-400" },
+  blue: { dot: "bg-blue-500", bar: "bg-blue-400" },
+  indigo: { dot: "bg-indigo-500", bar: "bg-indigo-400" },
+  purple: { dot: "bg-purple-500", bar: "bg-purple-400" },
+  pink: { dot: "bg-pink-500", bar: "bg-pink-400" },
+};
+
+const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+
+export interface EventIndicator {
+  className: string;
+  style?: { backgroundColor: string };
+}
+
+// Cor única de bolinha/barra lateral. Aceita classes Tailwind (text-red-700 bg-red-50 ...) ou hex em event.color.
+export function getEventIndicator(
+  event: { type?: string | null; color?: string | null; isPassed?: boolean | null },
+  variant: "dot" | "bar" = "dot",
+): EventIndicator {
+  const custom = (event.color || "").trim();
+  if (HEX_COLOR.test(custom)) {
+    return { className: "", style: { backgroundColor: custom } };
+  }
+
+  const source = custom && custom !== "default" ? custom : getEventColor(event.type, Boolean(event.isPassed));
+  const match = source.match(/(?:^|\s)bg-([a-z]+)-\d+/) || source.match(/(?:^|\s)text-([a-z]+)-\d+/);
+  const palette = INDICATOR_COLORS[match?.[1] ?? ""] ?? INDICATOR_COLORS.slate;
+  return { className: palette[variant] };
+}
+
+// Constrói o título resumido do evento para exibição nos calendários.
+// omitTime: use quando o componente já exibe event.startTime separadamente.
+export function getEventLabel(
+  event: { type?: string; description?: string | null },
+  omitTime = false,
+): string {
   const type = event.type || "";
   const desc = event.description || "";
-  
+
   // Se o tipo contém intervalo de horário (ex: 7-13, 13-19, 19-01), retorna o tipo completo
   if (/\d{1,2}-\d{1,2}/.test(type)) {
-    return type;
+    if (!omitTime) return type;
+    const withoutRange = type.replace(/\s*\(?\s*\d{1,2}(?::\d{2})?\s*-\s*\d{1,2}(?::\d{2})?\s*\)?/g, "").trim();
+    return withoutRange || type;
   }
   
   const typeLower = type.toLowerCase();
@@ -62,6 +120,8 @@ export function getEventLabel(event: { type?: string; description?: string | nul
   else if (typeLower.includes("apoio")) label = "Apoio";
   else if (typeLower.includes("corredor")) label = "Corredor";
   
+  if (omitTime) return label;
+
   // Tenta extrair do dicionário caso não tenha achado nenhum tempo direto na string
   if (!timeStr) {
     const mappedTime = SHIFT_HOURS[typeLower];

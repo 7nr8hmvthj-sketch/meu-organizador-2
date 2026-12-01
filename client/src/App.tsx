@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Capacitor } from "@capacitor/core";
 import { SplashScreen } from "@capacitor/splash-screen";
 import { StatusBar, Style } from "@capacitor/status-bar";
@@ -25,32 +25,30 @@ import {
   CalendarDays,
   CalendarRange,
   DollarSign,
-  Pill,
   Moon,
   Sun,
   LogOut,
   Menu,
   X,
-  Book
+  Book,
+  WifiOff
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 interface NavigationProps {
   userRole?: string;
   username?: string;
-  userId?: number;
 }
 
 // Verifica se o usuário tem acesso restrito (role "trainer" vinda do banco)
-function isRestrictedUser(userRole?: string, _username?: string): boolean {
+function isRestrictedUser(userRole?: string): boolean {
   return userRole === "trainer";
 }
 
-function Navigation({ userRole, username, userId }: NavigationProps) {
+function Navigation({ userRole, username }: NavigationProps) {
   const [location] = useLocation();
   const { theme, toggleTheme } = useTheme();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const utils = trpc.useUtils();
 
   const logoutMutation = trpc.auth.logout.useMutation({
     onSuccess: () => {
@@ -63,23 +61,18 @@ function Navigation({ userRole, username, userId }: NavigationProps) {
     },
   });
 
-  // Define navigation items based on user role
-  // excludeUsernames: lista de usernames que NÃO devem ver este item
+  // Itens de menu por role, alinhados com as rotas da <Switch> e com o backend (nonTrainerProcedure).
+  // /medicamentos segue com rota ativa, porém oculto do menu.
   const allNavItems = [
     { path: "/", label: "Mensal", icon: CalendarDays, roles: ["admin", "trainer", "user"] },
     { path: "/agenda", label: "Semanal", icon: CalendarRange, roles: ["admin", "trainer", "user"] },
     { path: "/eventos", label: "Escala", icon: Calendar, roles: ["admin"] },
     { path: "/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: ["admin"] },
     { path: "/diario", label: "Diário", icon: Book, roles: ["admin", "user"] },
-    { path: "/financeiro", label: "Financeiro", icon: DollarSign, roles: ["admin"] },
-    // { path: "/medicamentos", label: "Medicamentos", icon: Pill, roles: ["admin", "user"] }, // OCULTO
+    { path: "/financeiro", label: "Financeiro", icon: DollarSign, roles: ["admin", "user"] },
   ];
 
-  const navItems = allNavItems.filter(item => {
-    // Filtrar por role — sem hardcode de usernames
-    if (!item.roles.includes(userRole || "")) return false;
-    return true;
-  });
+  const navItems = allNavItems.filter(item => item.roles.includes(userRole || ""));
 
   return (
     <>
@@ -136,7 +129,7 @@ function Navigation({ userRole, username, userId }: NavigationProps) {
       </aside>
 
       {/* Mobile Header */}
-      <header className="lg:hidden fixed top-0 left-0 right-0 h-[calc(4rem+max(env(safe-area-inset-top,0px),48px))] bg-card border-b z-50 flex items-center justify-between px-4" style={{ paddingTop: 'max(env(safe-area-inset-top, 0px), 48px)' }}>
+      <header className="lg:hidden fixed top-0 left-0 right-0 h-[calc(4rem+env(safe-area-inset-top,0px))] pt-[env(safe-area-inset-top,0px)] bg-card border-b z-50 flex items-center justify-between px-4">
         <div>
           <h1 className="text-lg font-bold bg-gradient-to-r from-indigo-500 to-purple-600 bg-clip-text text-transparent">
             Meus Plantões
@@ -157,7 +150,7 @@ function Navigation({ userRole, username, userId }: NavigationProps) {
 
       {/* Mobile Menu */}
       {mobileMenuOpen && (
-        <div className="lg:hidden fixed inset-x-0 bottom-0 top-[calc(4rem+max(env(safe-area-inset-top,0px),48px))] bg-background z-40">
+        <div className="lg:hidden fixed inset-x-0 bottom-0 top-[calc(4rem+env(safe-area-inset-top,0px))] bg-background z-40">
           <nav className="p-4 space-y-1">
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -216,27 +209,26 @@ function Navigation({ userRole, username, userId }: NavigationProps) {
 interface AuthenticatedAppProps {
   userRole?: string;
   username?: string;
-  userId?: number;
 }
 
-function AuthenticatedApp({ userRole, username, userId }: AuthenticatedAppProps) {
+function AuthenticatedApp({ userRole, username }: AuthenticatedAppProps) {
   const [location, setLocation] = useLocation();
 
   // Redirecionar trainers para /agenda em rotas sensíveis
   useEffect(() => {
-    if (isRestrictedUser(userRole, username)) {
+    if (isRestrictedUser(userRole)) {
       // Bloquear acesso a rotas sensíveis
       const restrictedPaths = ["/eventos", "/dashboard", "/financeiro", "/workplaces", "/medicamentos", "/diario"];
       if (restrictedPaths.includes(location)) {
         setLocation("/agenda");
       }
     }
-  }, [userRole, username, location, setLocation]);
+  }, [userRole, location, setLocation]);
 
   return (
     <div className="min-h-screen bg-background">
-      <Navigation userRole={userRole} username={username} userId={userId} />
-      <main className="lg:ml-64 lg:pt-0 lg:pb-0" style={{ paddingTop: 'calc(4rem + max(env(safe-area-inset-top, 0px), 48px))', paddingBottom: 'calc(5rem + max(env(safe-area-inset-bottom, 0px), 8px))' }}>
+      <Navigation userRole={userRole} username={username} />
+      <main className="lg:ml-64 pt-[calc(4rem+env(safe-area-inset-top,0px))] pb-[calc(5rem+max(env(safe-area-inset-bottom,0px),8px))] lg:pt-0 lg:pb-0">
         <div className="w-full px-4 py-4 lg:px-8 max-w-[1920px] mx-auto">
           <Switch>
             {/* Rota do calendário mensal - acessível a todos */}
@@ -263,7 +255,7 @@ function AuthenticatedApp({ userRole, username, userId }: AuthenticatedAppProps)
               <div className="text-center py-20">
                 <h1 className="text-2xl font-bold">Página não encontrada</h1>
                 <Link
-                  href={isRestrictedUser(userRole, username) ? "/agenda" : "/"}
+                  href={isRestrictedUser(userRole) ? "/agenda" : "/"}
                   className="text-primary hover:underline mt-4 inline-block"
                 >
                   Voltar ao início
@@ -283,28 +275,33 @@ interface AuthenticatedUserInfo {
   userId?: number;
 }
 
+// Janela curta pós-login em que uma checagem com cookie ainda ausente não derruba a sessão
+const POST_LOGIN_GRACE_MS = 5000;
+
 function AppContent() {
   const [location] = useLocation();
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
-  const [userInfo, setUserInfo] = useState<any>(null);
-  const { data: authData, isLoading, refetch } = trpc.auth.checkSimpleAuth.useQuery();
+  const [userInfo, setUserInfo] = useState<AuthenticatedUserInfo | null>(null);
+  const lastLoginAtRef = useRef(0);
+  const { data: authData, isLoading, isError, refetch, dataUpdatedAt } = trpc.auth.checkSimpleAuth.useQuery();
 
   useEffect(() => {
     if (isLoading || !authData) return;
 
     if (authData.isAuthenticated) {
       setIsAuthenticated(true);
-      setUserInfo(authData.user);
+      setUserInfo(authData.user ?? null);
       return;
     }
 
-    // Evita que uma checagem tardia/pós-login com cookie ausente derrube a entrada
-    // que acabou de ser confirmada pela mutação de login.
-    if (isAuthenticated !== true) {
-      setIsAuthenticated(false);
-      setUserInfo(null);
-    }
-  }, [authData, isAuthenticated, isLoading]);
+    // Evita que uma checagem pós-login com cookie ausente derrube a entrada recém-confirmada.
+    // Fora dessa janela, expiração/revogação encerra a sessão normalmente.
+    if (Date.now() - lastLoginAtRef.current < POST_LOGIN_GRACE_MS) return;
+
+    setIsAuthenticated(false);
+    setUserInfo(null);
+    // dataUpdatedAt garante reavaliação a cada refetch, mesmo com resposta idêntica
+  }, [authData, isLoading, dataUpdatedAt]);
 
   if (location === "/privacy") {
     return <PrivacyPolicyPage />;
@@ -318,13 +315,14 @@ function AppContent() {
     // No iOS/TestFlight, a checagem imediatamente após o login pode ficar pendente.
     // Como o login já foi validado pelo backend, entramos no app com os dados retornados
     // pela própria mutação e apenas atualizamos a sessão em segundo plano.
+    lastLoginAtRef.current = Date.now();
     setIsAuthenticated(true);
     setUserInfo(loginUserInfo);
 
     refetch()
       .then(result => {
         if (result.data?.isAuthenticated) {
-          setUserInfo(result.data.user);
+          setUserInfo(result.data.user ?? null);
         }
       })
       .catch(error => {
@@ -340,11 +338,27 @@ function AppContent() {
     );
   }
 
+  // Falha de rede/servidor na checagem de sessão: não confundir com sessão expirada
+  if (isError && isAuthenticated !== true) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-4 bg-background px-6 text-center">
+        <WifiOff className="w-10 h-10 text-muted-foreground" />
+        <div>
+          <h1 className="text-lg font-semibold">Falha de conexão</h1>
+          <p className="text-sm text-muted-foreground mt-1">
+            Não foi possível verificar sua sessão. Verifique sua internet e tente novamente.
+          </p>
+        </div>
+        <Button onClick={() => { void refetch(); }}>Tentar novamente</Button>
+      </div>
+    );
+  }
+
   if (!isAuthenticated) {
     return <Login onLoginSuccess={handleLoginSuccess} />;
   }
 
-  return <AuthenticatedApp userRole={userInfo?.role} username={userInfo?.username} userId={userInfo?.userId} />;
+  return <AuthenticatedApp userRole={userInfo?.role} username={userInfo?.username} />;
 }
 
 function App() {

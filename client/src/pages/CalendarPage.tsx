@@ -1,26 +1,24 @@
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useRef } from "react";
 import { trpc } from "@/lib/trpc";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Pencil, Trash2, Plus, Tags, Briefcase, DollarSign, FileSpreadsheet, Building } from "lucide-react";
+import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Pencil, Trash2, Plus, Tags, DollarSign, Building } from "lucide-react";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import CategoryManager from "./CategoryManager";
 import WorkplaceManager from "../components/WorkplaceManager";
 import { UnlinkedRateManager } from "../components/UnlinkedRateManager";
 import FinancialDashboard from "../components/FinancialDashboard";
-import CsvManager from "@/components/CsvManager";
 import { MobileCalendar } from "@/components/MobileCalendar";
-import { useLocation } from "wouter";
-import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameMonth, isToday, addMonths, subMonths, getDay, getDate, parseISO } from "date-fns";
+import { ShiftDividerDialog } from "@/components/ShiftDividerDialog";
+import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameMonth, isToday, addMonths, subMonths, getDay, getDate } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { toast } from "sonner";
 import { normalizeDateKey } from "@/lib/dateUtils";
-import { getEventColor, getEventLabel, extractTimeFromDescription, SHIFT_HOURS } from "@/lib/eventUtils";
+import { getEventColor, getEventLabel, getEventIndicator, isShiftEvent } from "@/lib/eventUtils";
 
 // Tipos globais fixos (sempre visíveis para todos)
 const GLOBAL_EVENT_TYPES = [
@@ -32,52 +30,54 @@ const GLOBAL_EVENT_TYPES = [
   { value: "Personalizado", label: "Personalizado" },
 ];
 
-// --- CALCULADOR DE HORAS ZN (Dia 20 ao 19) BASEADO EXCLUSIVAMENTE NO LOCAL DE TRABALHO ---
+// --- CALCULADOR DE HORAS ZN (ciclo do workplace Zona Norte) ---
+// O ciclo termina em cycleEndDay do mês de targetDate e começa em cycleStartDay (mês anterior quando start > end).
 function calculateZNHours(events: any[], targetDate: Date, workplacesSummary?: any[]): number {
-  const startDate = new Date(targetDate.getFullYear(), targetDate.getMonth() - 1, 20);
-  const endDate = new Date(targetDate.getFullYear(), targetDate.getMonth(), 19, 23, 59, 59);
-  
-  // Localiza o ID da Zona Norte pelo workplace cadastrado
-  const znWorkplaceId = workplacesSummary?.find((w: any) => w.name.toLowerCase().includes("zona norte"))?.id || -1;
+  const znWorkplace = workplacesSummary?.find((w: any) => (w.name || "").toLowerCase().includes("zona norte"));
+  if (!znWorkplace) return 0;
+
+  const startDay = Number(znWorkplace.cycleStartDay) || 1;
+  const year = targetDate.getFullYear();
+  const month = targetDate.getMonth();
+  const endDay = Math.min(Number(znWorkplace.cycleEndDay) || 31, new Date(year, month + 1, 0).getDate());
+
+  const startRef = startDay > endDay ? new Date(year, month - 1, startDay) : new Date(year, month, startDay);
+  const endRef = new Date(year, month, endDay);
+  const startKey = normalizeDateKey(startRef);
+  const endKey = normalizeDateKey(endRef);
 
   let totalHours = 0;
-  
-  events.forEach(event => {
-    if (event.isCancelled) return; 
-    if (event.workplaceId !== znWorkplaceId) return;
 
-    const eventDate = new Date(event.date + 'T12:00:00Z');
-    
-    if (eventDate >= startDate && eventDate <= endDate) {
-      if (event.startTime && event.endTime) {
-        const [startH, startM] = event.startTime.split(':').map(Number);
-        const [endH, endM] = event.endTime.split(':').map(Number);
-        let startMins = startH * 60 + startM;
-        let endMins = endH * 60 + endM;
-        
-        if (endMins <= startMins) endMins += 1440; 
-        totalHours += (endMins - startMins) / 60;
-      }
+  events.forEach(event => {
+    if (event.isCancelled || event.isPassed) return;
+    if (event.workplaceId !== znWorkplace.id) return;
+
+    const eventKey = normalizeDateKey(event.date);
+    if (!eventKey || eventKey < startKey || eventKey > endKey) return;
+
+    if (event.startTime && event.endTime) {
+      const [startH, startM] = event.startTime.split(':').map(Number);
+      const [endH, endM] = event.endTime.split(':').map(Number);
+      if ([startH, startM, endH, endM].some(Number.isNaN)) return;
+      const startMins = startH * 60 + startM;
+      let endMins = endH * 60 + endM;
+
+      if (endMins <= startMins) endMins += 1440;
+      totalHours += (endMins - startMins) / 60;
     }
   });
   return totalHours;
 }
 
 export default function CalendarPage() {
-  const [, navigate] = useLocation();
   const [currentMonth, setCurrentMonth] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
-  const [showDayModal, setShowDayModal] = useState(false);
   const [showAddTrainingModal, setShowAddTrainingModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showAddEventModal, setShowAddEventModal] = useState(false);
 
   const [showShiftDivider, setShowShiftDivider] = useState(false);
-  const [doctorsCount, setDoctorsCount] = useState<number>(2);
-  const [dividerStartTime, setDividerStartTime] = useState("01:00");
-  const [dividerEndTime, setDividerEndTime] = useState("07:00");
-  const [dividedShifts, setDividedShifts] = useState<string[]>([]);
   
   const [deleteMode, setDeleteMode] = useState<'single' | 'future' | 'all'>('single');
 
@@ -87,7 +87,6 @@ export default function CalendarPage() {
   
   const [eventType, setEventType] = useState<string>("");
   const [customEventType, setCustomEventType] = useState<string>("");
-  const [eventTime, setEventTime] = useState<string>("");
   const [eventDescription, setEventDescription] = useState<string>("");
   
   // Adições de Estado para Workplace
@@ -99,34 +98,28 @@ export default function CalendarPage() {
   
   const [isRecurring, setIsRecurring] = useState(false);
   const [recurrenceType, setRecurrenceType] = useState<"weekly" | "monthly">("weekly");
-  const [recurrenceInterval, setRecurrenceInterval] = useState(1);
   const [monthlyOccurrences, setMonthlyOccurrences] = useState<number[]>([1, 2, 3, 4, 5]);
-  const [recurrenceEndDate, setRecurrenceEndDate] = useState("2026-12-31");
+  const [recurrenceEndDate, setRecurrenceEndDate] = useState(() => `${new Date().getFullYear()}-12-31`);
   
   const [startTime, setStartTime] = useState<string>("");
   const [endTime, setEndTime] = useState<string>("");
-  const [eventColor, setEventColor] = useState<string>("default");
   const [eventValue, setEventValue] = useState<string>("");
   const [viewMode, setViewMode] = useState<'text' | 'dots'>('text');
   
   const [showCategoryManager, setShowCategoryManager] = useState(false);
   const [showWorkplaceManager, setShowWorkplaceManager] = useState(false);
   const [showUnlinkedManager, setShowUnlinkedManager] = useState(false);
-  const [showCsvManager, setShowCsvManager] = useState(false);
   const [showFinanceModal, setShowFinanceModal] = useState(false);
   const [financialDate, setFinancialDate] = useState<Date>(() => new Date());
-
-  type CalendarFilter = "todos" | "plantoes" | "pessoal";
-  const [calendarFilter, setCalendarFilter] = useState<CalendarFilter>("todos");
 
   const resetForm = () => {
     setEventType("");
     setCustomEventType("");
-    setEventTime("");
     setStartTime("");
     setEndTime("");
-    setEventColor("default");
     setEventDescription("");
+    setEventValue("");
+    setIsPassed(false);
     setWorkplaceId("");
     setIsRecurring(false);
     setEditingEvent(null);
@@ -136,11 +129,6 @@ export default function CalendarPage() {
   };
 
   const { data: dbCategories = [] } = trpc.categories.list.useQuery();
-  const addCustomCategoryMutation = trpc.categories.addCustom.useMutation({
-    onSuccess: () => {
-      utils?.categories?.list?.invalidate?.();
-    },
-  });
 
   const EVENT_TYPES = useMemo(() => {
     const types = [...GLOBAL_EVENT_TYPES];
@@ -161,65 +149,33 @@ export default function CalendarPage() {
     return types;
   }, [dbCategories]);
 
-  const PREDEFINED_COLORS = useMemo(() => {
-    return [
-      { name: "Padrão Automático", value: "default" },
-      { name: "Vermelho (HC/Enfermaria)", value: "text-red-700 bg-red-50 dark:bg-red-900/30 border-red-200" },
-      { name: "Laranja (ZN/Porta)", value: "text-amber-700 bg-amber-50 dark:bg-amber-900/30 border-amber-200" },
-      { name: "Amarelo", value: "text-yellow-700 bg-yellow-50 dark:bg-yellow-900/30 border-yellow-200" },
-      { name: "Azul", value: "text-blue-700 bg-blue-50 dark:bg-blue-900/30 border-blue-200" },
-      { name: "Verde", value: "text-green-700 bg-green-50 dark:bg-green-900/30 border-green-200" },
-      { name: "Roxo", value: "text-purple-700 bg-purple-50 dark:bg-purple-900/30 border-purple-200" },
-      { name: "Rosa", value: "text-pink-700 bg-pink-50 dark:bg-pink-900/30 border-pink-200" },
-      { name: "Turquesa", value: "text-teal-700 bg-teal-50 dark:bg-teal-900/30 border-teal-200" },
-      { name: "Cinza", value: "text-gray-700 bg-gray-100 dark:bg-gray-800/30 border-gray-300" },
-      { name: "Laranja (Sala)", value: "text-orange-700 bg-orange-50 dark:bg-orange-900/30 border-orange-200" },
-      { name: "Ciano (Observação)", value: "text-cyan-700 bg-cyan-50 dark:bg-cyan-900/30 border-cyan-200" },
-    ];
-  }, []);
-
-  const { data: allEvents = [] } = trpc.events.list.useQuery();
+  const { data: rawEvents = [] } = trpc.events.list.useQuery();
   const { data: authData } = trpc.auth.checkSimpleAuth.useQuery();
   const utils = trpc.useUtils();
 
   const isTrainer = authData?.user?.role === "trainer";
   const isAdmin = authData?.user?.role === "admin";
-  const isMainAdmin = authData?.user?.userId === 1;
-  const currentUsername = authData?.user?.username;
 
   const { data: workplaces = [] } = trpc.workplaces.list.useQuery(undefined, {
     enabled: Boolean(authData?.user) && !isTrainer,
   });
 
-  const currentMonthNum = currentMonth.getMonth() + 1;
-  const currentYearNum = currentMonth.getFullYear();
-
-  const filteredEvents = useMemo(() => {
-    if (calendarFilter === "todos") return allEvents;
-    if (calendarFilter === "plantoes") {
-      return allEvents.filter((e: any) => {
-        const type = (e.type || "").toLowerCase();
-        return type.includes("zn") || type.includes("hc") || type.includes("zona norte") || type.includes("home care");
-      });
-    }
-    if (calendarFilter === "pessoal") {
-      return allEvents.filter((e: any) => {
-        const type = (e.type || "").toLowerCase();
-        return !type.includes("zn") && !type.includes("hc") && !type.includes("zona norte") && !type.includes("home care");
-      });
-    }
-    return allEvents;
-  }, [allEvents, calendarFilter]);
+  // Privacidade: trainers não veem lembretes (reforçado também no backend)
+  const allEvents = useMemo(() => {
+    if (!isTrainer) return rawEvents;
+    return rawEvents.filter((e: any) => !(e.type || "").toLowerCase().includes("lembrete"));
+  }, [rawEvents, isTrainer]);
 
   const eventsByDate = useMemo(() => {
-    const map: Record<string, any[]> = {};
-    filteredEvents.forEach((event: any) => {
+    const map = new Map<string, any[]>();
+    allEvents.forEach((event: any) => {
       const key = normalizeDateKey(event.date);
-      if (!map[key]) map[key] = [];
-      map[key].push(event);
+      const list = map.get(key);
+      if (list) list.push(event);
+      else map.set(key, [event]);
     });
     return map;
-  }, [filteredEvents]);
+  }, [allEvents]);
 
   const calendarDays = useMemo(() => {
     const start = startOfMonth(currentMonth);
@@ -234,6 +190,7 @@ export default function CalendarPage() {
       toast.success("Evento criado com sucesso");
       resetForm();
       setShowAddEventModal(false);
+      setShowAddTrainingModal(false);
     },
     onError: (error) => {
       toast.error(`Erro: ${error.message}`);
@@ -253,6 +210,19 @@ export default function CalendarPage() {
     },
   });
 
+  const createManyMutation = trpc.events.createMany.useMutation({
+    onSuccess: (created) => {
+      utils.events.list.invalidate();
+      utils.workplaces.getMonthlySummary.invalidate();
+      toast.success(`${created.length} evento(s) criado(s) com sucesso`);
+      resetForm();
+      setShowAddEventModal(false);
+    },
+    onError: (error) => {
+      toast.error(`Erro ao criar eventos: ${error.message}`);
+    },
+  });
+
   const deleteEventMutation = trpc.events.delete.useMutation({
     onSuccess: (deletedEvents) => {
       utils.events.list.invalidate();
@@ -261,8 +231,9 @@ export default function CalendarPage() {
         action: {
           label: 'Desfazer',
           onClick: () => {
+            // createMany não suporta isPassed/passedReason; value é preservado
             const payload = deletedEvents.map((ev: any) => ({
-              date: typeof ev.date === 'string' ? ev.date.split('T')[0] : new Date(ev.date).toISOString().split('T')[0],
+              date: normalizeDateKey(ev.date),
               type: ev.type,
               description: ev.description || undefined,
               startTime: ev.startTime || undefined,
@@ -270,6 +241,7 @@ export default function CalendarPage() {
               color: ev.color || undefined,
               isShift: ev.isShift,
               workplaceId: ev.workplaceId || undefined,
+              value: ev.value != null && ev.value !== "" && !Number.isNaN(Number(ev.value)) ? Number(ev.value) : undefined,
             }));
             createManyMutation.mutate(payload);
           }
@@ -284,42 +256,23 @@ export default function CalendarPage() {
     },
   });
 
-  const createManyMutation = trpc.events.createMany.useMutation({
-    onSuccess: (created) => {
-      utils.events.list.invalidate();
-      toast.success(`${created.length} evento(s) criado(s) com sucesso`);
-      resetForm();
-      setShowAddEventModal(false);
-    },
-    onError: (error) => {
-      toast.error(`Erro ao criar eventos: ${error.message}`);
-    },
-  });
-
-  // Gera array de datas para eventos recorrentes
+  // Gera array de datas para eventos recorrentes (comparação por chave YYYY-MM-DD)
   const generateRecurringDates = (startDate: Date): string[] => {
     const dates: string[] = [];
-    const endDate = recurrenceEndDate ? new Date(recurrenceEndDate + "T12:00:00") : new Date(startDate.getFullYear(), 11, 31);
-    let cursor = new Date(startDate);
+    const endKey = normalizeDateKey(recurrenceEndDate) || `${startDate.getFullYear()}-12-31`;
+    let cursor = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
 
-    if (recurrenceType === "weekly") {
-      while (cursor <= endDate) {
+    while (format(cursor, "yyyy-MM-dd") <= endKey) {
+      if (recurrenceType === "weekly") {
         dates.push(format(cursor, "yyyy-MM-dd"));
-        cursor = new Date(cursor);
-        cursor.setDate(cursor.getDate() + 7);
-      }
-    } else {
-      // Mensal: avança semana a semana mas filtra pela semana do mês
-      while (cursor <= endDate) {
-        // Calcula qual semana do mês é o cursor (1-5)
-        const dayOfMonth = cursor.getDate();
-        const weekOfMonth = Math.ceil(dayOfMonth / 7);
+      } else {
+        // Mensal: avança semana a semana mas filtra pela semana do mês (1-5)
+        const weekOfMonth = Math.ceil(cursor.getDate() / 7);
         if (monthlyOccurrences.includes(weekOfMonth)) {
           dates.push(format(cursor, "yyyy-MM-dd"));
         }
-        cursor = new Date(cursor);
-        cursor.setDate(cursor.getDate() + 7);
       }
+      cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 7);
     }
     return dates;
   };
@@ -338,19 +291,16 @@ export default function CalendarPage() {
       return;
     }
 
+    const wpId = workplaceId ? Number(workplaceId) : undefined;
     const basePayload = {
       type,
       description: eventDescription ? eventDescription.trim() : undefined,
       startTime: startTime || undefined,
       endTime: endTime || undefined,
-      color: eventColor !== "default" ? eventColor : undefined,
-      isShift: false,
-      workplaceId: workplaceId ? Number(workplaceId) : undefined,
+      isShift: isShiftEvent(type, wpId),
+      workplaceId: wpId,
       value: eventValue ? Number(eventValue) : undefined,
     };
-
-    // Fechar modal imediatamente para evitar cliques duplicados
-    setShowAddEventModal(false);
 
     if (!isRecurring) {
       createEventMutation.mutate({ ...basePayload, date: dateStr });
@@ -368,27 +318,29 @@ export default function CalendarPage() {
   const handleUpdateEvent = () => {
     if (!editingEvent) return;
 
-    // Fechar modal imediatamente para evitar cliques duplicados
-    setShowEditModal(false);
+    const type = eventType === "Personalizado" ? customEventType : eventType;
+    if (!type.trim()) {
+      toast.error("Digite o tipo de evento personalizado");
+      return;
+    }
+
+    const wpId = workplaceId ? Number(workplaceId) : null;
 
     updateEventMutation.mutate({
       id: editingEvent.id,
-      type: eventType === "Personalizado" ? customEventType : eventType,
+      type,
       description: eventDescription ? eventDescription.trim() : undefined,
       startTime: startTime || undefined,
       endTime: endTime || undefined,
-      color: eventColor !== "default" ? eventColor : undefined,
-      isPassed: isPassed,
-      workplaceId: workplaceId ? Number(workplaceId) : undefined,
+      // isPassed só pode ser alterado por admin (o backend rejeita os demais)
+      ...(isAdmin ? { isPassed } : {}),
+      workplaceId: wpId,
       value: eventValue ? Number(eventValue) : null,
     });
   };
 
   const handleDeleteEvent = () => {
     if (!eventToDelete) return;
-
-    // Fechar modal imediatamente para evitar cliques duplicados
-    setShowDeleteConfirm(false);
 
     deleteEventMutation.mutate({
       id: eventToDelete.id,
@@ -398,12 +350,12 @@ export default function CalendarPage() {
 
   const handleEditEventClick = (event: any) => {
     setEditingEvent(event);
-    setEventType(event.type);
+    const knownType = EVENT_TYPES.some(t => t.value === event.type);
+    setEventType(knownType ? event.type : "Personalizado");
     setCustomEventType(event.type);
     setEventDescription(event.description ?? "");
     setStartTime(event.startTime ?? "");
     setEndTime(event.endTime ?? "");
-    setEventColor(event.color ?? "default");
     setIsPassed(event.isPassed || false);
     setWorkplaceId(event.workplaceId ?? "");
     setEventValue(event.value ? String(event.value) : "");
@@ -451,45 +403,6 @@ export default function CalendarPage() {
   // Faturamento visível para todos os admins e users (não trainers)
   const isRestrictedUser = isTrainer;
 
-  const calculateDivision = () => {
-    if (!dividerStartTime || !dividerEndTime) {
-      toast.error("Preencha os horários");
-      return;
-    }
-    const [startH, startM] = dividerStartTime.split(':').map(Number);
-    const [endH, endM] = dividerEndTime.split(':').map(Number);
-
-    let startTotal = startH * 60 + startM;
-    let endTotal = endH * 60 + endM;
-
-    // Matemática da madrugada
-    if (endTotal <= startTotal) endTotal += 24 * 60;
-
-    const diff = endTotal - startTotal;
-    const slice = Math.floor(diff / doctorsCount);
-
-    const result: string[] = [];
-    let current = startTotal;
-    for (let i = 0; i < doctorsCount; i++) {
-      const next = current + slice;
-      const sh = Math.floor((current % (24 * 60)) / 60).toString().padStart(2, '0');
-      const sm = (current % 60).toString().padStart(2, '0');
-      const eh = Math.floor((next % (24 * 60)) / 60).toString().padStart(2, '0');
-      const em = (next % 60).toString().padStart(2, '0');
-      const durationH = Math.floor(slice / 60);
-      const durationM = slice % 60;
-      const durationStr = durationM > 0 ? `${durationH}h${durationM}m` : `${durationH}h`;
-      result.push(`Médico ${i + 1}: ${sh}:${sm} às ${eh}:${em} (${durationStr})`);
-      current = next;
-    }
-    setDividedShifts(result);
-  };
-
-  const copyToClipboard = () => {
-    navigator.clipboard.writeText(dividedShifts.join('\n'));
-    toast.success("Copiado para a área de transferência!");
-  };
-
   return (
     <div className="w-full max-w-full -mt-6 lg:-mt-12 space-y-4 animate-in fade-in duration-500 pb-10">
       {/* Header */}
@@ -526,7 +439,7 @@ export default function CalendarPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => { setShowShiftDivider(true); setDividedShifts([]); }}
+              onClick={() => setShowShiftDivider(true)}
               className="px-2 font-bold"
               title="Divisor de Plantões"
             >
@@ -544,18 +457,16 @@ export default function CalendarPage() {
           days={calendarDays}
           startDayOfWeek={getDay(startOfMonth(currentMonth))}
           selectedDate={selectedDate}
-          eventsByDate={new Map(Object.entries(eventsByDate))}
-          selectedDateEvents={selectedDate ? (eventsByDate[normalizeDateKey(selectedDate)] || []) : []}
-          isAdmin={isAdmin}
+          eventsByDate={eventsByDate}
+          selectedDateEvents={selectedDate ? (eventsByDate.get(normalizeDateKey(selectedDate)) || []) : []}
           isTrainer={isTrainer}
           onDayClick={(day) => { setSelectedDate(day); }}
-          onAddEvent={() => setShowAddEventModal(true)}
+          onAddEvent={() => (isTrainer ? setShowAddTrainingModal(true) : setShowAddEventModal(true))}
           onEditEvent={handleEditEventClick}
           onDeleteEvent={handleDeleteClick}
           onTodayClick={() => { setCurrentMonth(new Date()); setSelectedDate(new Date()); }}
           onPrevMonth={() => setCurrentMonth(subMonths(currentMonth, 1))}
           onNextMonth={() => setCurrentMonth(addMonths(currentMonth, 1))}
-          getEventColor={getEventColor}
           normalizeDateKey={normalizeDateKey}
         />
         </div>
@@ -569,7 +480,7 @@ export default function CalendarPage() {
             <Button variant={viewMode === "dots" ? "default" : "ghost"} size="sm" className="h-6 text-[10px] px-2" onClick={() => setViewMode("dots")}>Bolinhas</Button>
           </div>
           <div className="flex gap-2 items-center">
-            <Button variant="outline" size="sm" onClick={() => { setShowShiftDivider(true); setDividedShifts([]); }} title="Divisor de Plantões">
+            <Button variant="outline" size="sm" onClick={() => setShowShiftDivider(true)} title="Divisor de Plantões">
               <span className="hidden sm:inline">Dividir Plantão</span>
               <span className="sm:hidden font-bold">÷ Horas</span>
             </Button>
@@ -595,9 +506,10 @@ export default function CalendarPage() {
             ))}
             {calendarDays.map((day) => {
               const dayKey = normalizeDateKey(day);
-              const dayEvents = eventsByDate[dayKey] || [];
+              const dayEvents = eventsByDate.get(dayKey) || [];
               const dayNumber = getDate(day);
               const closingWorkplaces = workplaces.filter((wp: any) => wp.cycleEndDay === dayNumber);
+              const znWorkplace = workplaces.find((wp: any) => (wp.name || "").toLowerCase().includes("zona norte"));
 
               return (
                 <button
@@ -616,13 +528,12 @@ export default function CalendarPage() {
                   {viewMode === 'dots' ? (
                     <div className="flex flex-wrap justify-center gap-[3px] mt-1 px-1">
                       {dayEvents.slice(0, 6).map((e: any) => {
-                        const baseColorClasses = e.color ? (e.isPassed ? "opacity-50 " + e.color : e.color) : getEventColor(e.type, e.isPassed);
-                        const colorMatch = baseColorClasses.match(/text-([a-z]+)-700/);
-                        const dotBg = colorMatch ? `bg-${colorMatch[1]}-500` : 'bg-slate-400';
+                        const indicator = getEventIndicator(e, "dot");
                         return (
                           <div
                             key={e.id}
-                            className={`w-2 h-2 rounded-full ${dotBg} ${e.isPassed ? "opacity-40" : ""}`}
+                            className={`w-2 h-2 rounded-full ${indicator.className} ${e.isPassed ? "opacity-40" : ""}`}
+                            style={indicator.style}
                             title={getEventLabel({type: e.type, description: e.description})}
                           />
                         );
@@ -631,11 +542,12 @@ export default function CalendarPage() {
                   ) : (
                     <div className="flex flex-col gap-0.5 w-full px-1 mt-1 overflow-hidden">
                       {dayEvents.slice(0, 4).map((e: any) => {
-                        const baseColorClasses = e.color ? (e.isPassed ? "opacity-50 " + e.color : e.color) : getEventColor(e.type, e.isPassed);
+                        const customColor = e.color && e.color !== "default" && !String(e.color).startsWith("#") ? e.color : null;
+                        const baseColorClasses = customColor ? (e.isPassed ? "opacity-50 " + customColor : customColor) : getEventColor(e.type, e.isPassed);
                         return (
                           <div key={e.id} className={`text-[9px] px-1 py-0.5 rounded-sm truncate w-full border-l-4 text-left font-medium ${baseColorClasses} ${e.isPassed ? "line-through opacity-60" : ""}`}>
                             {e.startTime && <span className="font-extrabold mr-0.5">{e.startTime}</span>}
-                            {getEventLabel({type: e.type, description: e.description})}
+                            {getEventLabel({type: e.type, description: e.description}, Boolean(e.startTime))}
                           </div>
                         );
                       })}
@@ -644,13 +556,13 @@ export default function CalendarPage() {
                       )}
                     </div>
                   )}
-                  {/* Legenda de Horas ZN no dia 19 */}
-                  {dayNumber === 19 && (() => {
-                    const znH = calculateZNHours(allEvents.filter((e: any) => e.createdBy === currentUsername), day, workplaces);
+                  {/* Legenda de Horas ZN no dia de fechamento do ciclo */}
+                  {znWorkplace && dayNumber === Math.min(znWorkplace.cycleEndDay || 31, getDate(endOfMonth(day))) && (() => {
+                    const znH = calculateZNHours(allEvents, day, workplaces);
                     return znH > 0 ? (
                       <div className="absolute top-0.5 right-0.5">
-                        <span className="text-[7px] font-bold text-amber-700 bg-amber-100 border border-amber-300 rounded px-0.5 py-0" title="Total de horas ZN do ciclo (dia 20 ao 19)">
-                          {znH}h ZN
+                        <span className="text-[7px] font-bold text-amber-700 bg-amber-100 border border-amber-300 rounded px-0.5 py-0" title={`Total de horas ZN do ciclo (dia ${znWorkplace.cycleStartDay} ao ${znWorkplace.cycleEndDay})`}>
+                          {Number.isInteger(znH) ? znH : znH.toFixed(1)}h ZN
                         </span>
                       </div>
                     ) : null;
@@ -690,16 +602,15 @@ export default function CalendarPage() {
           <div className="space-y-2 max-h-[50vh] overflow-y-auto">
             {(() => {
               const dayKey = selectedDate ? normalizeDateKey(selectedDate) : "";
-              const dayEvents = dayKey ? (eventsByDate[dayKey] || []) : [];
+              const dayEvents = dayKey ? (eventsByDate.get(dayKey) || []) : [];
               if (!selectedDate) return <p className="text-center text-muted-foreground text-sm py-4">Clique num dia para ver os eventos.</p>;
               if (dayEvents.length === 0) return <p className="text-center text-muted-foreground text-sm py-4">Sem eventos neste dia.</p>;
               return dayEvents.map((event: any) => {
-                const colorClass = event.color || getEventColor(event.type, event.isPassed || false);
-                const bgMatch = colorClass.match(/bg-([a-z]+)-/);
-                const barColor = bgMatch ? `bg-${bgMatch[1]}-400` : "bg-slate-400";
+                const indicator = getEventIndicator(event, "bar");
+                const hasValue = Number(event.value) > 0 && !Number.isNaN(Number(event.value));
                 return (
                   <div key={event.id} className="flex shadow-sm rounded-md bg-card border overflow-hidden">
-                    <div className={`w-3 shrink-0 ${barColor} ${event.isPassed ? "opacity-50" : ""}`}></div>
+                    <div className={`w-3 shrink-0 ${indicator.className} ${event.isPassed ? "opacity-50" : ""}`} style={indicator.style}></div>
                     <div className={`flex-1 p-3 flex justify-between items-center ${event.isPassed ? "opacity-60" : ""}`}>
                       <div className="flex-1 pr-2">
                         {event.startTime && (
@@ -714,7 +625,7 @@ export default function CalendarPage() {
                         </div>
                         <div className="text-[11px] text-muted-foreground mt-0.5">
                           {event.type} {event.isPassed && "(Repassado)"}
-                          {event.value && <span className="ml-2 text-emerald-600 dark:text-emerald-400 font-semibold">R$ {Number(event.value).toFixed(2).replace('.', ',')}</span>}
+                          {hasValue && <span className="ml-2 text-emerald-600 dark:text-emerald-400 font-semibold">R$ {Number(event.value).toFixed(2).replace('.', ',')}</span>}
                         </div>
                       </div>
                       {!isTrainer && (
@@ -806,55 +717,6 @@ export default function CalendarPage() {
             <DialogTitle>Gerenciador de Categorias</DialogTitle>
           </DialogHeader>
           <CategoryManager open={showCategoryManager} onOpenChange={setShowCategoryManager} />
-        </DialogContent>
-      </Dialog>
-
-      {/* CSV Manager Dialog */}
-      <Dialog open={showCsvManager} onOpenChange={setShowCsvManager}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Importar CSV</DialogTitle>
-          </DialogHeader>
-          <CsvManager open={showCsvManager} onOpenChange={setShowCsvManager} allEvents={allEvents} />
-        </DialogContent>
-      </Dialog>
-
-      {/* Day Modal */}
-      <Dialog open={showDayModal} onOpenChange={setShowDayModal}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="flex items-center justify-between">
-              <span>{selectedDate && format(selectedDate, "dd 'de' MMMM", { locale: ptBR })}</span>
-              {!isTrainer && <Button size="sm" onClick={() => { setShowDayModal(false); setShowAddEventModal(true); }} className="ml-4"><Plus className="w-4 h-4 mr-1" /> Novo Evento</Button>}
-            </DialogTitle>
-          </DialogHeader>
-
-          <div className="space-y-3 max-h-96 overflow-y-auto">
-            {selectedDate && eventsByDate[normalizeDateKey(selectedDate)] && eventsByDate[normalizeDateKey(selectedDate)].length > 0 ? (
-              eventsByDate[normalizeDateKey(selectedDate)].map((event: any) => (
-                <Card key={event.id} className={getEventColor(event.type, event.isPassed || false)}>
-                  <CardContent className="pt-3 flex items-center justify-between">
-                    <div className="flex-1">
-                      <p className="font-semibold text-sm">{getEventLabel({ type: event.type, description: event.description })}</p>
-                      {event.description && event.description.trim() !== event.type && (
-                        <p className="text-xs text-muted-foreground mt-1">
-                          {event.description.replace(event.type, '').trim()}
-                        </p>
-                      )}
-                      {event.value && <p className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold mt-1">R$ {Number(event.value).toFixed(2).replace('.', ',')}</p>}
-                      <p className="text-xs text-muted-foreground mt-1">Criado por: {event.createdBy || 'Sistema'}</p>
-                    </div>
-                    <div className="flex gap-2">
-                      <Button size="sm" variant="ghost" onClick={() => handleEditEventClick(event)}><Pencil className="w-4 h-4" /></Button>
-                      <Button size="sm" variant="ghost" onClick={() => { setEventToDelete(event); setShowDeleteConfirm(true); }}><Trash2 className="w-4 h-4" /></Button>
-                    </div>
-                  </CardContent>
-                </Card>
-              ))
-            ) : (
-              <p className="text-sm text-muted-foreground text-center py-4">Nenhum evento neste dia</p>
-            )}
-          </div>
         </DialogContent>
       </Dialog>
 
@@ -1023,7 +885,12 @@ export default function CalendarPage() {
             <Button variant="outline" onClick={() => setShowAddEventModal(false)}>
               Cancelar
             </Button>
-            <Button onClick={handleAddEvent}>Criar</Button>
+            <Button
+              onClick={handleAddEvent}
+              disabled={createEventMutation.isPending || createManyMutation.isPending}
+            >
+              Criar
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1070,15 +937,17 @@ export default function CalendarPage() {
               />
             </div>
 
-            <div className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                id="isPassed"
-                checked={isPassed}
-                onChange={(e) => setIsPassed(e.target.checked)}
-              />
-              <Label htmlFor="isPassed">Marcar como Passado/Repassado</Label>
-            </div>
+            {isAdmin && (
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  id="isPassed"
+                  checked={isPassed}
+                  onChange={(e) => setIsPassed(e.target.checked)}
+                />
+                <Label htmlFor="isPassed">Marcar como Passado/Repassado</Label>
+              </div>
+            )}
 
             {/* Local de Trabalho — oculto para trainers */}
             {!isTrainer && (
@@ -1143,7 +1012,7 @@ export default function CalendarPage() {
             <Button variant="outline" onClick={() => setShowEditModal(false)}>
               Cancelar
             </Button>
-            <Button onClick={handleUpdateEvent}>Atualizar</Button>
+            <Button onClick={handleUpdateEvent} disabled={updateEventMutation.isPending}>Atualizar</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1178,7 +1047,7 @@ export default function CalendarPage() {
             <Button variant="outline" onClick={() => setShowDeleteConfirm(false)}>
               Cancelar
             </Button>
-            <Button variant="destructive" onClick={handleDeleteEvent}>
+            <Button variant="destructive" onClick={handleDeleteEvent} disabled={deleteEventMutation.isPending}>
               Deletar
             </Button>
           </DialogFooter>
@@ -1225,44 +1094,12 @@ export default function CalendarPage() {
             <Button variant="outline" onClick={() => setShowAddTrainingModal(false)}>
               Cancelar
             </Button>
-            <Button onClick={handleAddTraining}>Criar</Button>
+            <Button onClick={handleAddTraining} disabled={createEventMutation.isPending}>Criar</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* Modal: Divisor de Plantões */}
-      <Dialog open={showShiftDivider} onOpenChange={setShowShiftDivider}>
-        <DialogContent>
-          <DialogHeader><DialogTitle>Divisor de Plantões</DialogTitle></DialogHeader>
-          <div className="space-y-4 py-4">
-            <div>
-              <Label>Número de Médicos</Label>
-              <Input type="number" min="2" max="10" value={doctorsCount} onChange={e => setDoctorsCount(Number(e.target.value))} />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>Horário Início</Label>
-                <Input type="time" value={dividerStartTime} onChange={e => setDividerStartTime(e.target.value)} />
-              </div>
-              <div>
-                <Label>Horário Fim</Label>
-                <Input type="time" value={dividerEndTime} onChange={e => setDividerEndTime(e.target.value)} />
-              </div>
-            </div>
-            <Button onClick={calculateDivision} className="w-full">Calcular Divisão</Button>
-
-            {dividedShifts.length > 0 && (
-              <div className="mt-4 p-3 bg-muted rounded-md space-y-2">
-                <h4 className="font-semibold text-sm">Resultado:</h4>
-                {dividedShifts.map((shift, idx) => (
-                  <div key={idx} className="text-sm font-mono">{shift}</div>
-                ))}
-                <Button variant="outline" size="sm" onClick={copyToClipboard} className="w-full mt-2">Copiar para WhatsApp</Button>
-              </div>
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
+      <ShiftDividerDialog open={showShiftDivider} onOpenChange={setShowShiftDivider} />
     </div>
   );
 }

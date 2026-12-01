@@ -205,6 +205,12 @@ const normalizeEvents = (events: any[]) => {
     .map(normalizeEvent);
 };
 
+// Lembretes são privados: trainers nunca recebem eventos do tipo "Lembrete" da agenda delegada
+const hideRemindersForTrainer = (events: any[], role: string) =>
+  role === "trainer"
+    ? events.filter(e => !(e.type || "").toLowerCase().includes("lembrete"))
+    : events;
+
 // Normaliza categorias do PostgreSQL (lowercase) para camelCase
 const normalizeCategory = (cat: any) => ({
   ...cat,
@@ -366,7 +372,7 @@ export const appRouter = router({
       const currentYear = new Date().getFullYear();
       // Amplia a busca: carrega do ano anterior até 2 anos no futuro
       const events = await db.getEventsByDateRange(effectiveUserId, `${currentYear - 1}-01-01`, `${currentYear + 2}-12-31`);
-      return normalizeEvents(events);
+      return normalizeEvents(hideRemindersForTrainer(events, ctx.user.role));
     }),
     
     listByDateRange: protectedProcedure
@@ -374,7 +380,7 @@ export const appRouter = router({
       .query(async ({ input, ctx }) => {
         const effectiveUserId = await getEffectiveUserId(ctx.user);
         const events = await db.getEventsByDateRange(effectiveUserId, input.startDate, input.endDate);
-        return normalizeEvents(events);
+        return normalizeEvents(hideRemindersForTrainer(events, ctx.user.role));
       }),
     
     // ATUALIZADO: Aceita workplaceId
