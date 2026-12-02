@@ -6,6 +6,7 @@
  */
 
 export interface ShiftEvent {
+  id?: number;
   date?: string | Date;
   type?: string | null;
   description?: string | null;
@@ -20,6 +21,20 @@ export interface ShiftEvent {
 export interface ShiftResult {
   hours: number;
   value: number;
+}
+
+/** Plantão que efetivamente entrou no somatório de um ciclo. */
+export interface SummaryShift {
+  id: number;
+  date: string; // YYYY-MM-DD
+  type: string;
+  description: string | null;
+  startTime: string | null;
+  endTime: string | null;
+  hours: number;
+  value: number;
+  /** true quando o valor veio de event.value > 0 (e não de horas x taxa). */
+  isFixedValue: boolean;
 }
 
 export interface EngineWorkplace {
@@ -59,6 +74,7 @@ export interface WorkplaceSummary {
   adjustmentReason: string | null;
   totalHours: number;
   totalValue: number;
+  shifts: SummaryShift[];
 }
 
 export interface UnlinkedSummary {
@@ -68,6 +84,7 @@ export interface UnlinkedSummary {
   hourlyRate: number;
   hours: number;
   total: number;
+  shifts: SummaryShift[];
 }
 
 export interface MonthlySummary {
@@ -129,6 +146,14 @@ export function parseHoursFromTimes(startTime?: string | null, endTime?: string 
   return (end - start) / 60;
 }
 
+function getSavedValue(event: ShiftEvent): number {
+  const parsedValue =
+    event.value !== null && event.value !== undefined && event.value !== ""
+      ? parseFloat(String(event.value))
+      : 0;
+  return Number.isFinite(parsedValue) ? parsedValue : 0;
+}
+
 export function calcShift(event: ShiftEvent, hourlyRate: number): ShiftResult {
   if (event.isCancelled || event.isPassed) return { hours: 0, value: 0 };
 
@@ -137,11 +162,7 @@ export function calcShift(event: ShiftEvent, hourlyRate: number): ShiftResult {
     hours = parseHoursFromText(`${event.type ?? ""} ${event.description ?? ""}`);
   }
 
-  const parsedValue =
-    event.value !== null && event.value !== undefined && event.value !== ""
-      ? parseFloat(String(event.value))
-      : 0;
-  const savedValue = Number.isFinite(parsedValue) ? parsedValue : 0;
+  const savedValue = getSavedValue(event);
 
   if (savedValue > 0) return { hours, value: savedValue };
   return { hours, value: round2(hours * hourlyRate) };
@@ -229,6 +250,31 @@ function parseOverride(adj: EngineAdjustment | undefined): number | null {
   return Number.isNaN(n) ? null : n;
 }
 
+function toSummaryShift(event: ShiftEvent, date: string, result: ShiftResult): SummaryShift {
+  return {
+    id: event.id ?? 0,
+    date,
+    type: event.type ?? "",
+    description: event.description ?? null,
+    startTime: event.startTime ?? null,
+    endTime: event.endTime ?? null,
+    hours: result.hours,
+    value: result.value,
+    isFixedValue: getSavedValue(event) > 0,
+  };
+}
+
+/** Ordena por data, horário de início (nulos por último) e id. */
+function compareShifts(a: SummaryShift, b: SummaryShift): number {
+  if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+  if (a.startTime !== b.startTime) {
+    if (a.startTime === null) return 1;
+    if (b.startTime === null) return -1;
+    return a.startTime < b.startTime ? -1 : 1;
+  }
+  return a.id - b.id;
+}
+
 export function computeMonthlySummary(params: {
   month: number;
   year: number;
@@ -260,13 +306,16 @@ export function computeMonthlySummary(params: {
 
     let rawHours = 0;
     let rawValue = 0;
+    const shifts: SummaryShift[] = [];
     for (const { event, date } of datedEvents) {
       if (event.workplaceId !== wp.id) continue;
       if (date < startDate || date > endDate) continue;
-      const { hours, value } = calcShift(event, rate);
-      rawHours += hours;
-      rawValue += value;
+      const result = calcShift(event, rate);
+      rawHours += result.hours;
+      rawValue += result.value;
+      if (result.hours > 0 || result.value > 0) shifts.push(toSummaryShift(event, date, result));
     }
+    shifts.sort(compareShifts);
 
     const adj = adjustments.find((a) => a.workplaceId === wp.id);
     const overrideHours = parseOverride(adj);
@@ -288,6 +337,7 @@ export function computeMonthlySummary(params: {
       adjustmentReason: adj?.reason ?? null,
       totalHours,
       totalValue,
+      shifts,
     });
   }
 
@@ -298,6 +348,7 @@ export function computeMonthlySummary(params: {
     const rateValue = parseFloat(String(rateObj.hourlyRate));
     let hours = 0;
     let value = 0;
+    const shifts: SummaryShift[] = [];
     for (const { event, date } of datedEvents) {
       if (event.workplaceId) continue;
       if (date < startAvulso || date > endAvulso) continue;
@@ -305,7 +356,9 @@ export function computeMonthlySummary(params: {
       const shift = calcShift(event, rateValue);
       hours += shift.hours;
       value += shift.value;
+      if (shift.hours > 0 || shift.value > 0) shifts.push(toSummaryShift(event, date, shift));
     }
+    shifts.sort(compareShifts);
     const total = round2(value);
     totalRecebimentos += total;
     unlinkedSummary.push({
@@ -315,6 +368,7 @@ export function computeMonthlySummary(params: {
       hourlyRate: rateValue,
       hours,
       total,
+      shifts,
     });
   }
 

@@ -878,8 +878,8 @@ export const appRouter = router({
      * getMonthlySummary - Motor de Cálculo Financeiro Unificado
      *
      * Retorna:
-     *  - workplacesSummary: horas/valores por Local de Trabalho (com ciclo de pagamento)
-     *  - unlinkedSummary: plantões avulsos sem vínculo
+     *  - workplacesSummary: horas/valores por Local de Trabalho (com ciclo de pagamento) e `shifts` somados
+     *  - unlinkedSummary: plantões avulsos sem vínculo, também com `shifts` somados
      *  - totalRecebimentos: soma geral
      *  - receivingMonth/Year: mês de recebimento (input)
      *  - workedMonth/Year: mês de competência padrão (recebimento - 1)

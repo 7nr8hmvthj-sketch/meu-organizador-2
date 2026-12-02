@@ -199,4 +199,50 @@ describe("computeMonthlySummary", () => {
     expect(res.unlinkedSummary[0]).toMatchObject({ hours: 6, total: 480 });
     expect(res.totalRecebimentos).toBe(480);
   });
+
+  describe("shifts (detalhamento dos plantões somados)", () => {
+    it("soma das horas de shifts bate com rawHours e exclui passados/cancelados/fora do ciclo", () => {
+      const events = [
+        { id: 1, date: "2026-03-01", workplaceId: 1, startTime: "07:00", endTime: "19:00" },
+        { id: 2, date: "2026-03-31", workplaceId: 1, startTime: "07:00", endTime: "13:00" },
+        { id: 3, date: "2026-03-10", workplaceId: 1, startTime: "07:00", endTime: "19:00", isPassed: true },
+        { id: 4, date: "2026-03-11", workplaceId: 1, startTime: "07:00", endTime: "19:00", isCancelled: true },
+        { id: 5, date: "2026-04-01", workplaceId: 1, startTime: "07:00", endTime: "19:00" },
+        { id: 6, date: "2026-03-15", workplaceId: 1 },
+      ];
+      const { shifts, rawHours } = computeMonthlySummary({ ...base, events, workplaces: [znWorkplace] }).workplacesSummary[0];
+      expect(shifts.map((s) => s.id)).toEqual([1, 2]);
+      expect(shifts.reduce((s, x) => s + x.hours, 0)).toBe(rawHours);
+      expect(shifts.some((s) => [3, 4].includes(s.id))).toBe(false);
+    });
+
+    it("ordena por data, horário (nulos por último) e id, e marca valor fixo", () => {
+      const events = [
+        { id: 10, date: "2026-03-05", workplaceId: 1, type: "ZN 7-19" },
+        { id: 11, date: "2026-03-05", workplaceId: 1, startTime: "19:00", endTime: "23:00" },
+        { id: 12, date: "2026-03-05", workplaceId: 1, startTime: "07:00", endTime: "13:00", value: "700" },
+        { id: 9, date: "2026-03-06", workplaceId: 1, startTime: "07:00", endTime: "13:00" },
+        { id: 8, date: "2026-03-06", workplaceId: 1, startTime: "07:00", endTime: "13:00" },
+        { id: 13, date: "2026-03-02", workplaceId: 1, startTime: "07:00", endTime: "13:00" },
+      ];
+      const { shifts } = computeMonthlySummary({ ...base, events, workplaces: [znWorkplace] }).workplacesSummary[0];
+      expect(shifts.map((s) => s.id)).toEqual([13, 12, 11, 10, 8, 9]);
+      expect(shifts.find((s) => s.id === 12)).toMatchObject({ isFixedValue: true, value: 700, hours: 6 });
+      expect(shifts.find((s) => s.id === 11)).toMatchObject({ isFixedValue: false, value: 400, hours: 4 });
+      expect(shifts.find((s) => s.id === 10)).toMatchObject({ startTime: null, endTime: null, description: null, hours: 12 });
+    });
+
+    it("avulsos também retornam shifts coerentes com as horas somadas", () => {
+      const events = [
+        { id: 1, date: "2026-03-10", type: "Extra", startTime: "07:00", endTime: "13:00" },
+        { id: 2, date: "2026-03-11", type: "Extra", startTime: "07:00", endTime: "13:00", isPassed: true },
+        { id: 3, date: "2026-03-12", type: "Extra", startTime: "07:00", endTime: "13:00", isCancelled: true },
+        { id: 4, date: "2026-03-13", type: "Extra", workplaceId: 1, startTime: "07:00", endTime: "13:00" },
+      ];
+      const res = computeMonthlySummary({ ...base, events, workplaces: [], unlinkedRates: [{ id: 9, name: "Extra", type: "automatico", hourlyRate: "80" }] });
+      const [avulso] = res.unlinkedSummary;
+      expect(avulso.shifts.map((s) => s.id)).toEqual([1]);
+      expect(avulso.shifts.reduce((s, x) => s + x.hours, 0)).toBe(avulso.hours);
+    });
+  });
 });
