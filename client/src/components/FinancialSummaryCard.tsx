@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { ChevronLeft, ChevronRight, Briefcase, AlertTriangle, TrendingUp, Clock, Pencil, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import WorkplaceManager from "@/components/WorkplaceManager";
+import FinancialShiftsDialog, { getMonthRange } from "@/components/FinancialShiftsDialog";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../../../server/routers";
 
@@ -56,6 +57,10 @@ export function FinancialSummaryCard() {
   } = trpc.workplaces.getMonthlySummary.useQuery({ month, year });
   const summary: WorkplaceRow[] = summaryData?.workplacesSummary ?? [];
   const unlinkedSummary = summaryData?.unlinkedSummary ?? [];
+  const unlinkedRange = getMonthRange(
+    summaryData?.workedMonth ?? month,
+    summaryData?.workedYear ?? year,
+  );
 
   // ─── Query: eventos do mês trabalhado (competência) para detectar plantões sem vínculo ──
   const workedMonth = summaryData?.workedMonth;
@@ -281,7 +286,20 @@ export function FinancialSummaryCard() {
                           idx % 2 === 0 ? "" : "bg-muted/10"
                         }`}
                       >
-                        <td className="px-4 py-3 font-medium">{wp.workplaceName}</td>
+                        <td className="px-4 py-3 font-medium">
+                          {wp.workplaceName}
+                          <div>
+                            <FinancialShiftsDialog
+                              className="-ml-1.5"
+                              title={wp.workplaceName}
+                              cycleStart={wp.cycleStart}
+                              cycleEnd={wp.cycleEnd}
+                              shifts={wp.shifts}
+                              rawHours={wp.rawHours}
+                              overrideHours={wp.overrideHours}
+                            />
+                          </div>
+                        </td>
                         <td className="px-4 py-3 text-center tabular-nums text-muted-foreground">
                           <div className="flex items-center justify-center gap-1">
                             {wp.totalHours > 0 || wp.rawHours > 0 ? (
@@ -325,6 +343,16 @@ export function FinancialSummaryCard() {
                           <span className="ml-2 text-[10px] rounded bg-muted px-1 py-0.5 font-semibold text-muted-foreground">
                             Avulso
                           </span>
+                          <div>
+                            <FinancialShiftsDialog
+                              className="-ml-1.5"
+                              title={`${u.name} (avulso)`}
+                              cycleStart={unlinkedRange.start}
+                              cycleEnd={unlinkedRange.end}
+                              shifts={u.shifts}
+                              rawHours={u.hours}
+                            />
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-center tabular-nums text-muted-foreground">
                           {u.hours > 0 ? `${u.hours}h` : "0h"}

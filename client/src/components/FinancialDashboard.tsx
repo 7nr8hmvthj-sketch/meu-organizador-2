@@ -2,6 +2,7 @@ import { trpc } from "@/lib/trpc";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Building, Clock, DollarSign, AlertTriangle, RefreshCw } from "lucide-react";
+import FinancialShiftsDialog, { getMonthRange } from "@/components/FinancialShiftsDialog";
 
 const formatCurrency = (value: number) =>
   new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(value);
@@ -39,6 +40,8 @@ export default function FinancialDashboard({ targetDate }: { targetDate: Date })
       </Card>
     );
   }
+
+  const unlinkedRange = getMonthRange(financialData.workedMonth, financialData.workedYear);
 
   return (
     <div className="w-full space-y-4">
@@ -93,6 +96,15 @@ export default function FinancialDashboard({ targetDate }: { targetDate: Date })
                   </div>
                   <div className="font-bold text-sm text-emerald-600">{formatCurrency(wp.total)}</div>
                 </div>
+                <FinancialShiftsDialog
+                  className="mt-2 -ml-1.5"
+                  title={wp.name}
+                  cycleStart={wp.cycleStart}
+                  cycleEnd={wp.cycleEnd}
+                  shifts={wp.shifts}
+                  rawHours={wp.rawHours}
+                  overrideHours={wp.overrideHours}
+                />
               </CardContent>
             </Card>
           ))}
@@ -118,6 +130,14 @@ export default function FinancialDashboard({ targetDate }: { targetDate: Date })
                     </div>
                     <div className="font-bold text-sm text-emerald-600">{formatCurrency(avulso.total)}</div>
                   </div>
+                  <FinancialShiftsDialog
+                    className="mt-2 -ml-1.5"
+                    title={`${avulso.name} (avulso)`}
+                    cycleStart={unlinkedRange.start}
+                    cycleEnd={unlinkedRange.end}
+                    shifts={avulso.shifts}
+                    rawHours={avulso.hours}
+                  />
                 </CardContent>
               </Card>
             ))}
