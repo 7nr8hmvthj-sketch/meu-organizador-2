@@ -8,6 +8,7 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { validateSecurityEnv } from "./env";
+import { externalRouter } from "../routes/external";
 
 const CAPACITOR_ORIGIN = "capacitor://localhost";
 
@@ -64,6 +65,8 @@ async function startServer() {
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
   // OAuth callback under /api/oauth/callback
   registerOAuthRoutes(app);
+  // External integration API (Site da Residência)
+  app.use("/api/external", externalRouter);
   // tRPC API
   app.use(
     "/api/trpc",
