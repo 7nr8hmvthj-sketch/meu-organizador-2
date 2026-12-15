@@ -132,7 +132,7 @@ export function UnlinkedRateManager({
     setFormData({
       name: rate.name,
       hourlyRate: String(rate.hourlyRate ?? ""),
-      type: rate.type,
+      type: rate.type === "pessoal" ? "pessoal" : "automatico",
     });
     setEditingId(rate.id);
     setIsEditing(true);

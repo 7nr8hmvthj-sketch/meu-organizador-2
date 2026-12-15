@@ -14,18 +14,9 @@ import { toast } from "sonner";
 import { normalizeDateKey } from "@/lib/dateUtils";
 import { getEventColor, getEventLabel, getEventIndicator, extractTimeFromDescription, isShiftEvent } from "@/lib/eventUtils";
 import { ShiftDividerDialog } from "@/components/ShiftDividerDialog";
+import { CUSTOM_EVENT_TYPE, EventTypeSelect } from "@/components/EventTypeSelect";
 
 // --- COMPONENT ---
-
-// Tipos globais fixos (sempre visíveis para todos)
-const GLOBAL_EVENT_TYPES = [
-  { value: "Porta", label: "Porta" },
-  { value: "Observação", label: "Observação" },
-  { value: "Enfermaria", label: "Enfermaria" },
-  { value: "Sala de Emergência", label: "Sala de Emergência" },
-  { value: "Home Care", label: "Home Care" },
-  { value: "Personalizado", label: "Personalizado" },
-];
 
 const isTrainingType = (type: string) => {
   const t = type.toLowerCase();
@@ -62,7 +53,6 @@ export default function WeeklyCalendarPage() {
 
   const { data: rawEvents = [] } = trpc.events.list.useQuery();
   const { data: authData } = trpc.auth.checkSimpleAuth.useQuery();
-  const { data: dbCategories = [] } = trpc.categories.list.useQuery();
   const isTrainer = authData?.user?.role === "trainer";
   const isAdmin = authData?.user?.role === "admin";
   const currentUsername = authData?.user?.username;
@@ -110,18 +100,6 @@ export default function WeeklyCalendarPage() {
     },
     onError: (error) => toast.error(`Erro: ${error.message}`),
   });
-
-  const EVENT_TYPES = useMemo(() => {
-    const types = [...GLOBAL_EVENT_TYPES];
-    const globalNames = GLOBAL_EVENT_TYPES.map(g => g.value.toLowerCase());
-    dbCategories.forEach((cat: any) => {
-      const catUserId = cat.userId ?? cat.userid;
-      if (catUserId && !globalNames.includes(cat.name.toLowerCase())) {
-        types.unshift({ value: cat.name, label: cat.name });
-      }
-    });
-    return types;
-  }, [dbCategories]);
 
   const resetForm = () => {
     setEventType("");
@@ -189,7 +167,7 @@ export default function WeeklyCalendarPage() {
       toast.error("Selecione uma data e tipo de evento");
       return;
     }
-    const type = eventType === "Personalizado" ? customEventType : eventType;
+    const type = eventType === CUSTOM_EVENT_TYPE ? customEventType : eventType;
     if (!type.trim()) {
       toast.error("Digite o tipo de evento personalizado");
       return;
@@ -210,8 +188,7 @@ export default function WeeklyCalendarPage() {
 
   const handleEditClick = (event: typeof editableEvents[0]) => {
     setEditingEvent(event);
-    const knownType = EVENT_TYPES.some(t => t.value === event.type);
-    setEventType(knownType ? event.type : "Personalizado");
+    setEventType(event.type);
     setCustomEventType(event.type);
     setEventDescription(event.description || "");
     setStartTime(event.startTime || "");
@@ -229,7 +206,7 @@ export default function WeeklyCalendarPage() {
       toast.error("Selecione o tipo de evento.");
       return;
     }
-    const type = eventType === "Personalizado" ? customEventType : eventType;
+    const type = eventType === CUSTOM_EVENT_TYPE ? customEventType : eventType;
     if (!type.trim()) {
       toast.error("Digite o tipo de evento personalizado");
       return;
@@ -466,23 +443,9 @@ export default function WeeklyCalendarPage() {
           )}
           
           <div className="space-y-4 py-2 max-h-[70vh] overflow-y-auto px-2 flex-1">
-            <div>
-              <Label>Tipo de Evento</Label>
-              <Select value={eventType} onValueChange={setEventType}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Selecione..." />
-                </SelectTrigger>
-                <SelectContent>
-                  {EVENT_TYPES.map((type) => (
-                    <SelectItem key={type.value} value={type.value}>
-                      {type.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <EventTypeSelect value={eventType} onChange={setEventType} />
 
-            {eventType === "Personalizado" && (
+            {eventType === CUSTOM_EVENT_TYPE && (
               <div>
                 <Label>Nome Personalizado</Label>
                 <Input
@@ -567,23 +530,9 @@ export default function WeeklyCalendarPage() {
             <DialogTitle>Editar Evento</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-2 max-h-[70vh] overflow-y-auto px-2 flex-1">
-            <div>
-              <Label>Tipo de Evento</Label>
-              <Select value={eventType} onValueChange={setEventType}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Selecione..." />
-                </SelectTrigger>
-                <SelectContent>
-                  {EVENT_TYPES.map((type) => (
-                    <SelectItem key={type.value} value={type.value}>
-                      {type.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <EventTypeSelect value={eventType} onChange={setEventType} />
 
-            {eventType === "Personalizado" && (
+            {eventType === CUSTOM_EVENT_TYPE && (
               <div>
                 <Label>Nome Personalizado</Label>
                 <Input
