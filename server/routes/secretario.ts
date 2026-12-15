@@ -22,6 +22,20 @@ interface AgendaItemResponse {
   valor: number | null;
   moeda: "BRL";
   atualizado_em: string;
+  avisos?: string[];
+}
+
+// Cache em memória para Idempotency-Key (TTL de 24h)
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+const idempotencyCache = new Map<string, { payload: AgendaItemResponse; createdAt: number }>();
+
+function limparIdempotencyExpirado() {
+  const agora = Date.now();
+  for (const [key, entry] of idempotencyCache.entries()) {
+    if (agora - entry.createdAt > IDEMPOTENCY_TTL_MS) {
+      idempotencyCache.delete(key);
+    }
+  }
 }
 
 // --- Autenticação Bearer Token (comparação segura contra timing attack) ---
@@ -47,6 +61,11 @@ function autenticarSecretario(req: Request, res: Response, next: NextFunction) {
   }
 
   return next();
+}
+
+function getOwnerUserId(): number | null {
+  const id = Number(process.env.MUSE_OWNER_USER_ID || "1");
+  return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 // --- Helpers de Data/Fuso (America/Sao_Paulo -> -03:00) ---
@@ -111,6 +130,117 @@ function formatarIsoSaoPaulo(date: Date | string): string {
   return `${get("year")}-${get("month")}-${get("day")}T${hora}:${get("minute")}:${get("second")}${OFFSET}`;
 }
 
+function parseIsoDate(valor: unknown): Date | null {
+  if (typeof valor !== "string" || !valor.trim()) return null;
+  const dt = new Date(valor.trim());
+  if (Number.isNaN(dt.getTime())) return null;
+  return dt;
+}
+
+function extrairDataHoraSaoPaulo(dt: Date): { ymd: string; hhmm: string } {
+  const iso = formatarIsoSaoPaulo(dt); // YYYY-MM-DDTHH:MM:SS-03:00
+  return {
+    ymd: iso.slice(0, 10),
+    hhmm: iso.slice(11, 16),
+  };
+}
+
+function mapearEventoParaResposta(
+  ev: any,
+  workplaceMap: Map<number, string>
+): AgendaItemResponse {
+  const dataYmd = normalizarDataYMD(ev.date);
+  const startHHMM = normalizarHoraHHMM(ev.startTime);
+  const endHHMM = normalizarHoraHHMM(ev.endTime);
+
+  const diaInteiro = !startHHMM;
+  let inicioIso: string;
+  let fimIso: string;
+
+  if (diaInteiro) {
+    inicioIso = `${dataYmd}T00:00:00${OFFSET}`;
+    fimIso = `${dataYmd}T23:59:59${OFFSET}`;
+  } else {
+    inicioIso = `${dataYmd}T${startHHMM}:00${OFFSET}`;
+    const horaFim = endHHMM ?? startHHMM;
+    const dataFimYmd = horaFim < startHHMM ? somarDias(dataYmd, 1) : dataYmd;
+    fimIso = `${dataFimYmd}T${horaFim}:00${OFFSET}`;
+  }
+
+  const tipo: TipoItem = ev.isShift ? "plantao" : "evento";
+  const status: StatusItem = ev.isCancelled || ev.isPassed ? "cancelado" : "confirmado";
+  const wpId = ev.workplaceId ?? ev.workplaceid ?? null;
+  const local = wpId ? (workplaceMap.get(Number(wpId)) ?? null) : null;
+
+  return {
+    id: String(ev.id),
+    tipo,
+    titulo: ev.type || "Evento",
+    inicio: inicioIso,
+    fim: fimIso,
+    dia_inteiro: diaInteiro,
+    local,
+    descricao: ev.description ?? null,
+    status,
+    valor: ev.value !== undefined && ev.value !== null ? Number(ev.value) : null,
+    moeda: "BRL",
+    atualizado_em: formatarIsoSaoPaulo(ev.updatedAt ?? ev.createdAt ?? new Date()),
+  };
+}
+
+async function resolverWorkplaceId(
+  ownerUserId: number,
+  local?: string | null
+): Promise<{ workplaceId: number | null; workplaceMap: Map<number, string> }> {
+  const workplaces = await db.getWorkplaces(ownerUserId);
+  const workplaceMap = new Map<number, string>();
+  let matchedId: number | null = null;
+
+  const alvo = typeof local === "string" ? local.trim().toLowerCase() : "";
+
+  for (const w of workplaces) {
+    workplaceMap.set(w.id, w.name);
+    if (alvo && w.name.trim().toLowerCase() === alvo) {
+      matchedId = w.id;
+    }
+  }
+
+  return { workplaceId: matchedId, workplaceMap };
+}
+
+async function detectarSobreposicoes(
+  ownerUserId: number,
+  workplaceMap: Map<number, string>,
+  inicioIso: string,
+  fimIso: string,
+  ignorarId?: number
+): Promise<string[]> {
+  const inicioMs = new Date(inicioIso).getTime();
+  const fimMs = new Date(fimIso).getTime();
+  const dataBase = inicioIso.slice(0, 10);
+
+  const candidatos = await db.getEventsByDateRange(
+    ownerUserId,
+    somarDias(dataBase, -1),
+    somarDias(dataBase, 1)
+  );
+
+  const avisos: string[] = [];
+  for (const ev of candidatos as any[]) {
+    if (ignorarId !== undefined && Number(ev.id) === ignorarId) continue;
+    if (ev.isCancelled || ev.isPassed) continue;
+
+    const item = mapearEventoParaResposta(ev, workplaceMap);
+    const evInicioMs = new Date(item.inicio).getTime();
+    const evFimMs = new Date(item.fim).getTime();
+
+    if (inicioMs < evFimMs && fimMs > evInicioMs) {
+      avisos.push(`sobrepoe_item:${item.id}`);
+    }
+  }
+  return avisos;
+}
+
 router.use(autenticarSecretario);
 
 // --- 1. GET /api/secretario/ping ---
@@ -121,8 +251,8 @@ router.get("/ping", (_req: Request, res: Response) => {
 // --- 2. GET /api/secretario/agenda ---
 router.get("/agenda", async (req: Request, res: Response) => {
   try {
-    const ownerUserId = Number(process.env.MUSE_OWNER_USER_ID || "1");
-    if (!Number.isInteger(ownerUserId) || ownerUserId <= 0) {
+    const ownerUserId = getOwnerUserId();
+    if (!ownerUserId) {
       return res.status(500).json({ erro: "Usuário proprietário não configurado." });
     }
 
@@ -168,7 +298,6 @@ router.get("/agenda", async (req: Request, res: Response) => {
     }
     const incluirCancelados = incluirCanceladosParam === "true";
 
-    // Busca real no Supabase via server/db.ts
     const [eventos, workplaces] = await Promise.all([
       db.getEventsByDateRange(ownerUserId, inicio, fim),
       db.getWorkplaces(ownerUserId),
@@ -180,45 +309,7 @@ router.get("/agenda", async (req: Request, res: Response) => {
     }
 
     const itens: AgendaItemResponse[] = eventos
-      .map((ev: any): AgendaItemResponse => {
-        const dataYmd = normalizarDataYMD(ev.date);
-        const startHHMM = normalizarHoraHHMM(ev.startTime);
-        const endHHMM = normalizarHoraHHMM(ev.endTime);
-
-        const diaInteiro = !startHHMM;
-        let inicioIso: string;
-        let fimIso: string;
-
-        if (diaInteiro) {
-          inicioIso = `${dataYmd}T00:00:00${OFFSET}`;
-          fimIso = `${dataYmd}T23:59:59${OFFSET}`;
-        } else {
-          inicioIso = `${dataYmd}T${startHHMM}:00${OFFSET}`;
-          const horaFim = endHHMM ?? startHHMM;
-          // Se o plantão vira a meia-noite (ex: 19:00 -> 07:00), o fim é no dia seguinte
-          const dataFimYmd = horaFim < startHHMM ? somarDias(dataYmd, 1) : dataYmd;
-          fimIso = `${dataFimYmd}T${horaFim}:00${OFFSET}`;
-        }
-
-        const tipo: TipoItem = ev.isShift ? "plantao" : "evento";
-        const status: StatusItem = ev.isCancelled || ev.isPassed ? "cancelado" : "confirmado";
-        const local = ev.workplaceId ? (workplaceMap.get(ev.workplaceId) ?? null) : null;
-
-        return {
-          id: String(ev.id),
-          tipo,
-          titulo: ev.type || "Evento",
-          inicio: inicioIso,
-          fim: fimIso,
-          dia_inteiro: diaInteiro,
-          local,
-          descricao: ev.description ?? null,
-          status,
-          valor: ev.value !== undefined && ev.value !== null ? Number(ev.value) : null,
-          moeda: "BRL",
-          atualizado_em: formatarIsoSaoPaulo(ev.updatedAt ?? ev.createdAt ?? new Date()),
-        };
-      })
+      .map((ev: any) => mapearEventoParaResposta(ev, workplaceMap))
       .filter((item) => {
         if (tipoParam !== "todos" && item.tipo !== tipoParam) return false;
         if (!incluirCancelados && item.status === "cancelado") return false;
@@ -232,8 +323,275 @@ router.get("/agenda", async (req: Request, res: Response) => {
       itens,
     });
   } catch (err) {
-    console.error("[/api/secretario/agenda] erro:", err);
+    console.error("[GET /api/secretario/agenda] erro:", err);
     return res.status(500).json({ erro: "Erro interno ao consultar a agenda." });
+  }
+});
+
+// --- 3. POST /api/secretario/agenda ---
+router.post("/agenda", async (req: Request, res: Response) => {
+  try {
+    const ownerUserId = getOwnerUserId();
+    if (!ownerUserId) {
+      return res.status(500).json({ erro: "Usuário proprietário não configurado." });
+    }
+
+    const idempotencyKey = req.header("Idempotency-Key")?.trim();
+    if (idempotencyKey) {
+      limparIdempotencyExpirado();
+      const cached = idempotencyCache.get(idempotencyKey);
+      if (cached) {
+        return res.status(201).json(cached.payload);
+      }
+    }
+
+    const body = req.body ?? {};
+    const { tipo, titulo, inicio, fim, dia_inteiro, local, descricao, status, valor } = body;
+
+    if (!["plantao", "evento"].includes(tipo)) {
+      return res.status(400).json({ erro: "Campo 'tipo' obrigatório: use 'plantao' ou 'evento'." });
+    }
+    if (typeof titulo !== "string" || !titulo.trim()) {
+      return res.status(400).json({ erro: "Campo 'titulo' é obrigatório." });
+    }
+
+    const dtInicio = parseIsoDate(inicio);
+    const dtFim = parseIsoDate(fim);
+    if (!dtInicio || !dtFim) {
+      return res.status(400).json({ erro: "Campos 'inicio' e 'fim' devem ser datas ISO válidas." });
+    }
+    if (dtFim.getTime() <= dtInicio.getTime()) {
+      return res.status(400).json({ erro: "O campo 'fim' deve ser posterior a 'inicio'." });
+    }
+
+    const statusFinal: StatusItem = status ?? "confirmado";
+    if (!["confirmado", "pendente", "cancelado"].includes(statusFinal)) {
+      return res
+        .status(400)
+        .json({ erro: "Campo 'status' inválido: use 'confirmado', 'pendente' ou 'cancelado'." });
+    }
+
+    if (valor !== undefined && valor !== null && (typeof valor !== "number" || Number.isNaN(valor))) {
+      return res.status(400).json({ erro: "Campo 'valor' deve ser numérico ou null." });
+    }
+
+    const diaInteiro = Boolean(dia_inteiro);
+    const inicioSp = extrairDataHoraSaoPaulo(dtInicio);
+    const fimSp = extrairDataHoraSaoPaulo(dtFim);
+
+    const { workplaceId, workplaceMap } = await resolverWorkplaceId(ownerUserId, local);
+
+    const eventData: any = {
+      userId: ownerUserId,
+      date: inicioSp.ymd,
+      type: titulo.trim(),
+      description: typeof descricao === "string" ? descricao : null,
+      startTime: diaInteiro ? null : inicioSp.hhmm,
+      endTime: diaInteiro ? null : fimSp.hhmm,
+      isShift: tipo === "plantao",
+      isCancelled: statusFinal === "cancelado",
+      isPassed: false,
+      workplaceId,
+      value: valor !== undefined && valor !== null ? String(valor) : null,
+      createdBy: "muse",
+    };
+
+    const created = await db.createEvent(eventData);
+    if (!created) {
+      return res.status(500).json({ erro: "Não foi possível criar o item na agenda." });
+    }
+
+    const resposta = mapearEventoParaResposta(created, workplaceMap);
+    const avisos = await detectarSobreposicoes(
+      ownerUserId,
+      workplaceMap,
+      resposta.inicio,
+      resposta.fim,
+      Number(created.id)
+    );
+    if (avisos.length > 0) {
+      resposta.avisos = avisos;
+    }
+
+    if (idempotencyKey) {
+      idempotencyCache.set(idempotencyKey, { payload: resposta, createdAt: Date.now() });
+    }
+
+    return res.status(201).json(resposta);
+  } catch (err) {
+    console.error("[POST /api/secretario/agenda] erro:", err);
+    return res.status(500).json({ erro: "Erro interno ao criar item na agenda." });
+  }
+});
+
+// --- 4. PATCH /api/secretario/agenda/:id ---
+router.patch("/agenda/:id", async (req: Request, res: Response) => {
+  try {
+    const ownerUserId = getOwnerUserId();
+    if (!ownerUserId) {
+      return res.status(500).json({ erro: "Usuário proprietário não configurado." });
+    }
+
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ erro: "ID inválido." });
+    }
+
+    const escopo =
+      typeof req.query.escopo === "string" ? req.query.escopo.trim().toLowerCase() : "ocorrencia";
+    if (!["ocorrencia", "serie"].includes(escopo)) {
+      return res.status(400).json({ erro: "Parâmetro 'escopo' deve ser 'ocorrencia' ou 'serie'." });
+    }
+
+    const existente: any = await db.getEventById(id);
+    if (!existente || Number(existente.userId) !== ownerUserId) {
+      return res.status(404).json({ erro: "Item não encontrado." });
+    }
+
+    const body = req.body ?? {};
+    const { tipo, titulo, inicio, fim, dia_inteiro, local, descricao, status, valor } = body;
+
+    if (tipo !== undefined && !["plantao", "evento"].includes(tipo)) {
+      return res.status(400).json({ erro: "Campo 'tipo' inválido: use 'plantao' ou 'evento'." });
+    }
+    if (titulo !== undefined && (typeof titulo !== "string" || !titulo.trim())) {
+      return res.status(400).json({ erro: "Campo 'titulo' deve ser uma string não vazia." });
+    }
+    if (status !== undefined && !["confirmado", "pendente", "cancelado"].includes(status)) {
+      return res
+        .status(400)
+        .json({ erro: "Campo 'status' inválido: use 'confirmado', 'pendente' ou 'cancelado'." });
+    }
+    if (valor !== undefined && valor !== null && (typeof valor !== "number" || Number.isNaN(valor))) {
+      return res.status(400).json({ erro: "Campo 'valor' deve ser numérico ou null." });
+    }
+
+    const { workplaceId, workplaceMap } = await resolverWorkplaceId(ownerUserId, local);
+    const atualMapeado = mapearEventoParaResposta(existente, workplaceMap);
+
+    const dtInicio = inicio !== undefined ? parseIsoDate(inicio) : new Date(atualMapeado.inicio);
+    const dtFim = fim !== undefined ? parseIsoDate(fim) : new Date(atualMapeado.fim);
+
+    if (!dtInicio || !dtFim) {
+      return res.status(400).json({ erro: "Campos 'inicio' e 'fim' devem ser datas ISO válidas." });
+    }
+    if (dtFim.getTime() <= dtInicio.getTime()) {
+      return res.status(400).json({ erro: "O campo 'fim' deve ser posterior a 'inicio'." });
+    }
+
+    const updateData: Record<string, unknown> = {};
+    const diaInteiroFinal =
+      dia_inteiro !== undefined ? Boolean(dia_inteiro) : atualMapeado.dia_inteiro;
+
+    if (inicio !== undefined || fim !== undefined || dia_inteiro !== undefined) {
+      const inicioSp = extrairDataHoraSaoPaulo(dtInicio);
+      const fimSp = extrairDataHoraSaoPaulo(dtFim);
+      if (inicio !== undefined && escopo === "ocorrencia") {
+        updateData.date = inicioSp.ymd;
+      }
+      updateData.startTime = diaInteiroFinal ? null : inicioSp.hhmm;
+      updateData.endTime = diaInteiroFinal ? null : fimSp.hhmm;
+    }
+
+    if (tipo !== undefined) updateData.isShift = tipo === "plantao";
+    if (titulo !== undefined) updateData.type = titulo.trim();
+    if (descricao !== undefined) updateData.description = descricao;
+    if (status !== undefined) {
+      updateData.isCancelled = status === "cancelado";
+      if (status !== "cancelado") updateData.isPassed = false;
+    }
+    if (local !== undefined) updateData.workplaceId = local ? workplaceId : null;
+    if (valor !== undefined) updateData.value = valor !== null ? String(valor) : null;
+
+    if (escopo === "serie") {
+      const refYmd = normalizarDataYMD(existente.date);
+      const refDow = new Date(`${refYmd}T12:00:00Z`).getUTCDay();
+      const todos = await db.getEventsByDateRange(ownerUserId, "2020-01-01", "2035-12-31");
+
+      const daSerie = (todos as any[]).filter((ev) => {
+        if (ev.type !== existente.type) return false;
+        if ((ev.startTime ?? null) !== (existente.startTime ?? null)) return false;
+        const evDow = new Date(`${normalizarDataYMD(ev.date)}T12:00:00Z`).getUTCDay();
+        return evDow === refDow;
+      });
+
+      let atualizadoAlvo: any = null;
+      for (const ev of daSerie) {
+        const resUp = await db.updateEvent(Number(ev.id), ownerUserId, updateData);
+        if (Number(ev.id) === id) atualizadoAlvo = resUp;
+      }
+
+      if (!atualizadoAlvo) {
+        return res.status(404).json({ erro: "Item não encontrado." });
+      }
+      const resposta = mapearEventoParaResposta(atualizadoAlvo, workplaceMap);
+      return res.json(resposta);
+    }
+
+    const updated = await db.updateEvent(id, ownerUserId, updateData);
+    if (!updated) {
+      return res.status(404).json({ erro: "Item não encontrado." });
+    }
+
+    const resposta = mapearEventoParaResposta(updated, workplaceMap);
+    const avisos = await detectarSobreposicoes(
+      ownerUserId,
+      workplaceMap,
+      resposta.inicio,
+      resposta.fim,
+      id
+    );
+    if (avisos.length > 0) {
+      resposta.avisos = avisos;
+    }
+
+    return res.json(resposta);
+  } catch (err) {
+    console.error("[PATCH /api/secretario/agenda/:id] erro:", err);
+    return res.status(500).json({ erro: "Erro interno ao atualizar item na agenda." });
+  }
+});
+
+// --- 5. DELETE /api/secretario/agenda/:id ---
+router.delete("/agenda/:id", async (req: Request, res: Response) => {
+  try {
+    const ownerUserId = getOwnerUserId();
+    if (!ownerUserId) {
+      return res.status(500).json({ erro: "Usuário proprietário não configurado." });
+    }
+
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ erro: "ID inválido." });
+    }
+
+    const escopo =
+      typeof req.query.escopo === "string" ? req.query.escopo.trim().toLowerCase() : "ocorrencia";
+    if (!["ocorrencia", "serie"].includes(escopo)) {
+      return res.status(400).json({ erro: "Parâmetro 'escopo' deve ser 'ocorrencia' ou 'serie'." });
+    }
+
+    const existente: any = await db.getEventById(id);
+    if (!existente || Number(existente.userId) !== ownerUserId) {
+      return res.status(404).json({ erro: "Item não encontrado." });
+    }
+
+    if (escopo === "serie") {
+      await db.deleteEventSeries(
+        ownerUserId,
+        existente.type,
+        existente.startTime ?? null,
+        "all",
+        normalizarDataYMD(existente.date)
+      );
+    } else {
+      await db.deleteEvent(id);
+    }
+
+    return res.json({ ok: true, id: String(id) });
+  } catch (err) {
+    console.error("[DELETE /api/secretario/agenda/:id] erro:", err);
+    return res.status(500).json({ erro: "Erro interno ao apagar item na agenda." });
   }
 });
 
