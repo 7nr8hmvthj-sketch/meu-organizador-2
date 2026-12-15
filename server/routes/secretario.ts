@@ -25,6 +25,18 @@ interface AgendaItemResponse {
   avisos?: string[];
 }
 
+const CAMPOS_PERMITIDOS_ESCRITA = new Set([
+  "tipo",
+  "titulo",
+  "inicio",
+  "fim",
+  "dia_inteiro",
+  "local",
+  "descricao",
+  "status",
+  "valor",
+]);
+
 // Cache em memória para Idempotency-Key (TTL de 24h)
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const idempotencyCache = new Map<string, { payload: AgendaItemResponse; createdAt: number }>();
@@ -40,7 +52,12 @@ function limparIdempotencyExpirado() {
 
 // --- Autenticação Bearer Token (comparação segura contra timing attack) ---
 function autenticarSecretario(req: Request, res: Response, next: NextFunction) {
-  const tokenEsperado = process.env.MUSE_READ_TOKEN?.trim();
+  res.setHeader("Cache-Control", "no-store");
+
+  const tokenEsperado = (
+    process.env.MUSE_READ_TOKEN || process.env.SECRETARIO_API_TOKEN
+  )?.trim();
+
   if (!tokenEsperado) {
     return res.status(500).json({ erro: "Token de integração não configurado no servidor." });
   }
@@ -57,7 +74,7 @@ function autenticarSecretario(req: Request, res: Response, next: NextFunction) {
     crypto.timingSafeEqual(bufEsperado, bufRecebido);
 
   if (!valido) {
-    return res.status(401).json({ erro: "Token inválido ou ausente." });
+    return res.status(401).json({ erro: "não autorizado" });
   }
 
   return next();
@@ -66,6 +83,15 @@ function autenticarSecretario(req: Request, res: Response, next: NextFunction) {
 function getOwnerUserId(): number | null {
   const id = Number(process.env.MUSE_OWNER_USER_ID || "1");
   return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function validarCamposCorpo(body: Record<string, unknown>): string | null {
+  for (const key of Object.keys(body)) {
+    if (!CAMPOS_PERMITIDOS_ESCRITA.has(key)) {
+      return `Campo não permitido no corpo da requisição: '${key}'.`;
+    }
+  }
+  return null;
 }
 
 // --- Helpers de Data/Fuso (America/Sao_Paulo -> -03:00) ---
@@ -130,9 +156,12 @@ function formatarIsoSaoPaulo(date: Date | string): string {
   return `${get("year")}-${get("month")}-${get("day")}T${hora}:${get("minute")}:${get("second")}${OFFSET}`;
 }
 
-function parseIsoDate(valor: unknown): Date | null {
+// Exige ISO 8601 com offset explícito (ex.: -03:00 ou Z)
+function parseIsoDateComOffset(valor: unknown): Date | null {
   if (typeof valor !== "string" || !valor.trim()) return null;
-  const dt = new Date(valor.trim());
+  const trimmed = valor.trim();
+  if (!/(Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) return null;
+  const dt = new Date(trimmed);
   if (Number.isNaN(dt.getTime())) return null;
   return dt;
 }
@@ -346,6 +375,11 @@ router.post("/agenda", async (req: Request, res: Response) => {
     }
 
     const body = req.body ?? {};
+    const erroCampo = validarCamposCorpo(body);
+    if (erroCampo) {
+      return res.status(400).json({ erro: erroCampo });
+    }
+
     const { tipo, titulo, inicio, fim, dia_inteiro, local, descricao, status, valor } = body;
 
     if (!["plantao", "evento"].includes(tipo)) {
@@ -355,10 +389,12 @@ router.post("/agenda", async (req: Request, res: Response) => {
       return res.status(400).json({ erro: "Campo 'titulo' é obrigatório." });
     }
 
-    const dtInicio = parseIsoDate(inicio);
-    const dtFim = parseIsoDate(fim);
+    const dtInicio = parseIsoDateComOffset(inicio);
+    const dtFim = parseIsoDateComOffset(fim);
     if (!dtInicio || !dtFim) {
-      return res.status(400).json({ erro: "Campos 'inicio' e 'fim' devem ser datas ISO válidas." });
+      return res
+        .status(400)
+        .json({ erro: "Campos 'inicio' e 'fim' devem ser datas ISO 8601 válidas com offset (ex.: -03:00)." });
     }
     if (dtFim.getTime() <= dtInicio.getTime()) {
       return res.status(400).json({ erro: "O campo 'fim' deve ser posterior a 'inicio'." });
@@ -371,8 +407,12 @@ router.post("/agenda", async (req: Request, res: Response) => {
         .json({ erro: "Campo 'status' inválido: use 'confirmado', 'pendente' ou 'cancelado'." });
     }
 
-    if (valor !== undefined && valor !== null && (typeof valor !== "number" || Number.isNaN(valor))) {
-      return res.status(400).json({ erro: "Campo 'valor' deve ser numérico ou null." });
+    if (
+      valor !== undefined &&
+      valor !== null &&
+      (typeof valor !== "number" || Number.isNaN(valor) || valor < 0)
+    ) {
+      return res.status(400).json({ erro: "Campo 'valor' deve ser um número não negativo ou null." });
     }
 
     const diaInteiro = Boolean(dia_inteiro);
@@ -443,12 +483,17 @@ router.patch("/agenda/:id", async (req: Request, res: Response) => {
       return res.status(400).json({ erro: "Parâmetro 'escopo' deve ser 'ocorrencia' ou 'serie'." });
     }
 
+    const body = req.body ?? {};
+    const erroCampo = validarCamposCorpo(body);
+    if (erroCampo) {
+      return res.status(400).json({ erro: erroCampo });
+    }
+
     const existente: any = await db.getEventById(id);
     if (!existente || Number(existente.userId) !== ownerUserId) {
       return res.status(404).json({ erro: "Item não encontrado." });
     }
 
-    const body = req.body ?? {};
     const { tipo, titulo, inicio, fim, dia_inteiro, local, descricao, status, valor } = body;
 
     if (tipo !== undefined && !["plantao", "evento"].includes(tipo)) {
@@ -462,18 +507,25 @@ router.patch("/agenda/:id", async (req: Request, res: Response) => {
         .status(400)
         .json({ erro: "Campo 'status' inválido: use 'confirmado', 'pendente' ou 'cancelado'." });
     }
-    if (valor !== undefined && valor !== null && (typeof valor !== "number" || Number.isNaN(valor))) {
-      return res.status(400).json({ erro: "Campo 'valor' deve ser numérico ou null." });
+    if (
+      valor !== undefined &&
+      valor !== null &&
+      (typeof valor !== "number" || Number.isNaN(valor) || valor < 0)
+    ) {
+      return res.status(400).json({ erro: "Campo 'valor' deve ser um número não negativo ou null." });
     }
 
     const { workplaceId, workplaceMap } = await resolverWorkplaceId(ownerUserId, local);
     const atualMapeado = mapearEventoParaResposta(existente, workplaceMap);
 
-    const dtInicio = inicio !== undefined ? parseIsoDate(inicio) : new Date(atualMapeado.inicio);
-    const dtFim = fim !== undefined ? parseIsoDate(fim) : new Date(atualMapeado.fim);
+    const dtInicio =
+      inicio !== undefined ? parseIsoDateComOffset(inicio) : new Date(atualMapeado.inicio);
+    const dtFim = fim !== undefined ? parseIsoDateComOffset(fim) : new Date(atualMapeado.fim);
 
     if (!dtInicio || !dtFim) {
-      return res.status(400).json({ erro: "Campos 'inicio' e 'fim' devem ser datas ISO válidas." });
+      return res
+        .status(400)
+        .json({ erro: "Campos 'inicio' e 'fim' devem ser datas ISO 8601 válidas com offset (ex.: -03:00)." });
     }
     if (dtFim.getTime() <= dtInicio.getTime()) {
       return res.status(400).json({ erro: "O campo 'fim' deve ser posterior a 'inicio'." });
@@ -576,8 +628,9 @@ router.delete("/agenda/:id", async (req: Request, res: Response) => {
       return res.status(404).json({ erro: "Item não encontrado." });
     }
 
+    let deletados: any[] = [];
     if (escopo === "serie") {
-      await db.deleteEventSeries(
+      deletados = await db.deleteEventSeries(
         ownerUserId,
         existente.type,
         existente.startTime ?? null,
@@ -585,7 +638,11 @@ router.delete("/agenda/:id", async (req: Request, res: Response) => {
         normalizarDataYMD(existente.date)
       );
     } else {
-      await db.deleteEvent(id);
+      deletados = await db.deleteEvent(id, ownerUserId);
+    }
+
+    if (!Array.isArray(deletados) || deletados.length === 0) {
+      return res.status(500).json({ erro: "Falha ao efetivar a exclusão no banco de dados." });
     }
 
     return res.json({ ok: true, id: String(id) });
