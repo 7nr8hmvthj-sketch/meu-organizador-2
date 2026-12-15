@@ -14,21 +14,12 @@ import { UnlinkedRateManager } from "../components/UnlinkedRateManager";
 import FinancialDashboard from "../components/FinancialDashboard";
 import { MobileCalendar } from "@/components/MobileCalendar";
 import { ShiftDividerDialog } from "@/components/ShiftDividerDialog";
+import { CUSTOM_EVENT_TYPE, EventTypeSelect } from "@/components/EventTypeSelect";
 import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameMonth, isToday, addMonths, subMonths, getDay, getDate } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { toast } from "sonner";
 import { normalizeDateKey } from "@/lib/dateUtils";
 import { getEventColor, getEventLabel, getEventIndicator, isShiftEvent } from "@/lib/eventUtils";
-
-// Tipos globais fixos (sempre visíveis para todos)
-const GLOBAL_EVENT_TYPES = [
-  { value: "Porta", label: "Porta" },
-  { value: "Observação", label: "Observação" },
-  { value: "Enfermaria", label: "Enfermaria" },
-  { value: "Sala de Emergência", label: "Sala de Emergência" },
-  { value: "Home Care", label: "Home Care" },
-  { value: "Personalizado", label: "Personalizado" },
-];
 
 // --- CALCULADOR DE HORAS ZN (ciclo do workplace Zona Norte) ---
 // O ciclo termina em cycleEndDay do mês de targetDate e começa em cycleStartDay (mês anterior quando start > end).
@@ -127,27 +118,6 @@ export default function CalendarPage() {
     setTrainingTime("");
     setTrainingDescription("");
   };
-
-  const { data: dbCategories = [] } = trpc.categories.list.useQuery();
-
-  const EVENT_TYPES = useMemo(() => {
-    const types = [...GLOBAL_EVENT_TYPES];
-    const seenValues = new Set(GLOBAL_EVENT_TYPES.map(g => g.value.toLowerCase()));
-    dbCategories.forEach((cat: any) => {
-      const catUserId = cat.userId ?? cat.userid;
-      const nameLower = (cat.name || "").toLowerCase();
-      if (catUserId && !seenValues.has(nameLower)) {
-        seenValues.add(nameLower);
-        const persoIdx = types.findIndex(t => t.value === "Personalizado");
-        if (persoIdx >= 0) {
-          types.splice(persoIdx, 0, { value: cat.name, label: cat.name });
-        } else {
-          types.push({ value: cat.name, label: cat.name });
-        }
-      }
-    });
-    return types;
-  }, [dbCategories]);
 
   const { data: rawEvents = [] } = trpc.events.list.useQuery();
   const { data: authData } = trpc.auth.checkSimpleAuth.useQuery();
@@ -284,7 +254,7 @@ export default function CalendarPage() {
     }
 
     const dateStr = format(selectedDate, "yyyy-MM-dd");
-    const type = eventType === "Personalizado" ? customEventType : eventType;
+    const type = eventType === CUSTOM_EVENT_TYPE ? customEventType : eventType;
 
     if (!type.trim()) {
       toast.error("Digite o tipo de evento personalizado");
@@ -318,7 +288,7 @@ export default function CalendarPage() {
   const handleUpdateEvent = () => {
     if (!editingEvent) return;
 
-    const type = eventType === "Personalizado" ? customEventType : eventType;
+    const type = eventType === CUSTOM_EVENT_TYPE ? customEventType : eventType;
     if (!type.trim()) {
       toast.error("Digite o tipo de evento personalizado");
       return;
@@ -350,8 +320,7 @@ export default function CalendarPage() {
 
   const handleEditEventClick = (event: any) => {
     setEditingEvent(event);
-    const knownType = EVENT_TYPES.some(t => t.value === event.type);
-    setEventType(knownType ? event.type : "Personalizado");
+    setEventType(event.type);
     setCustomEventType(event.type);
     setEventDescription(event.description ?? "");
     setStartTime(event.startTime ?? "");
@@ -728,23 +697,9 @@ export default function CalendarPage() {
           </DialogHeader>
 
           <div className="space-y-4 py-2 max-h-[70vh] overflow-y-auto px-2 flex-1">
-            <div>
-              <Label>Tipo de Evento</Label>
-              <Select value={eventType} onValueChange={setEventType}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Selecione..." />
-                </SelectTrigger>
-                <SelectContent>
-                  {EVENT_TYPES.map((type) => (
-                    <SelectItem key={type.value} value={type.value}>
-                      {type.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <EventTypeSelect value={eventType} onChange={setEventType} />
 
-            {eventType === "Personalizado" && (
+            {eventType === CUSTOM_EVENT_TYPE && (
               <div>
                 <Label>Nome Personalizado</Label>
                 <Input
@@ -903,23 +858,9 @@ export default function CalendarPage() {
           </DialogHeader>
 
           <div className="space-y-4 py-2 max-h-[70vh] overflow-y-auto px-2 flex-1">
-            <div>
-              <Label>Tipo</Label>
-              <Select value={eventType} onValueChange={setEventType}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {EVENT_TYPES.map((type) => (
-                    <SelectItem key={type.value} value={type.value}>
-                      {type.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <EventTypeSelect value={eventType} onChange={setEventType} />
 
-            {eventType === "Personalizado" && (
+            {eventType === CUSTOM_EVENT_TYPE && (
               <div>
                 <Label>Nome Personalizado</Label>
                 <Input

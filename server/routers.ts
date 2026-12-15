@@ -6,6 +6,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import * as db from "./db";
 import { computeMonthlySummary, getQueryEndDate, getQueryStartDate } from "./financialEngine";
+import type { Category } from "../drizzle/schema";
 
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
@@ -36,9 +37,9 @@ const authAttempts = new Map<string, { count: number; resetAt: number }>();
 
 function checkAuthRateLimit(ip: string | undefined, username: string) {
   const now = Date.now();
-  for (const [k, v] of authAttempts) {
-    if (v.resetAt <= now) authAttempts.delete(k);
-  }
+  authAttempts.forEach((value, key) => {
+    if (value.resetAt <= now) authAttempts.delete(key);
+  });
   const key = `${ip ?? "unknown"}:${username.toLowerCase()}`;
   const entry = authAttempts.get(key);
   if (!entry) {
@@ -212,15 +213,17 @@ const hideRemindersForTrainer = (events: any[], role: string) =>
     : events;
 
 // Normaliza categorias do PostgreSQL (lowercase) para camelCase
-const normalizeCategory = (cat: any) => ({
+const normalizeCategory = (cat: Category): Category => ({
   ...cat,
-  isDefault: cat.isdefault ?? cat.isDefault,
-  sortOrder: cat.sortorder ?? cat.sortOrder,
-  userId: cat.userid ?? cat.userId ?? null,
-  createdAt: cat.createdat ?? cat.createdAt,
+  isDefault: (cat as any).isdefault ?? cat.isDefault,
+  sortOrder: (cat as any).sortorder ?? cat.sortOrder,
+  userId: (cat as any).userid ?? cat.userId ?? null,
+  createdAt: (cat as any).createdat ?? cat.createdAt,
 });
 
-const normalizeCategories = (cats: any[]) => cats.map(normalizeCategory);
+const normalizeCategories = (cats: Category[]) => cats.map(normalizeCategory);
+const categoryNameSchema = z.string().trim().min(1, "Nome obrigatório.").max(100, "Nome deve ter no máximo 100 caracteres.");
+const categoryColorSchema = z.string().min(1).max(255);
 
 // Divide a coluna de tags (CSV) em tags normalizadas (trim + lowercase), sem vazias
 const parseDiaryTags = (tags: string | null | undefined): string[] =>
@@ -742,20 +745,46 @@ export const appRouter = router({
   // Categories router
   categories: router({
     list: protectedProcedure.query(async ({ ctx }) => {
-      const cats = await db.getCategories(ctx.user.userId);
+      const cats = await db.listUserCategories(ctx.user.userId);
       return normalizeCategories(cats);
     }),
+
+    createUserCategory: protectedProcedure
+      .input(z.object({ name: categoryNameSchema, color: categoryColorSchema.optional() }))
+      .mutation(async ({ input, ctx }) => normalizeCategory(await db.createCategory({
+        userId: ctx.user.userId, name: input.name,
+        color: input.color ?? 'text-slate-700 bg-slate-50 dark:bg-slate-900/30 border-slate-200',
+      }))),
+
+    updateUserCategory: protectedProcedure
+      .input(z.object({
+        id: z.number().int(),
+        name: categoryNameSchema,
+        color: categoryColorSchema.optional(),
+        sortOrder: z.number().int().min(-2147483648).max(2147483647).optional(),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        const { id, ...data } = input;
+        const cat = await db.updateCategory(id, ctx.user.userId, data);
+        if (!cat) throw new TRPCError({ code: "NOT_FOUND", message: "Categoria não encontrada." });
+        return normalizeCategory(cat);
+      }),
+
+    deleteUserCategory: protectedProcedure
+      .input(z.object({ id: z.number().int() }))
+      .mutation(async ({ input, ctx }) => {
+        if (!await db.deleteCategory(input.id, ctx.user.userId)) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Categoria não encontrada." });
+        }
+        return true;
+      }),
     
     // Add a custom category for the current user
     addCustom: protectedProcedure
       .input(z.object({
-        name: z.string().min(1),
+        name: categoryNameSchema,
       }))
       .mutation(async ({ input, ctx }) => {
-        // Check if this user already has this custom category
-        const existingCats = await db.getCategories(ctx.user.userId);
-        const exists = existingCats.find((c: any) => c.name.toLowerCase() === input.name.toLowerCase() && (c.userId === ctx.user.userId || c.userid === ctx.user.userId));
-        if (exists) return normalizeCategory(exists);
         const cat = await db.createCategory({
           name: input.name,
           color: 'text-slate-700 bg-slate-50 dark:bg-slate-900/30 border-slate-200',
@@ -763,17 +792,17 @@ export const appRouter = router({
           icon: null,
           sortOrder: 100,
           userId: ctx.user.userId,
-        });
+        }, true);
         return cat ? normalizeCategory(cat) : null;
       }),
     
     create: adminProcedure
       .input(z.object({
-        name: z.string().min(1),
-        color: z.string().min(1),
-        type: z.string().default("outro"),
-        icon: z.string().optional(),
-        sortOrder: z.number().optional(),
+        name: categoryNameSchema,
+        color: categoryColorSchema,
+        type: z.string().max(50).default("outro"),
+        icon: z.string().max(50).optional(),
+        sortOrder: z.number().int().min(-2147483648).max(2147483647).optional(),
       }))
       .mutation(async ({ input, ctx }) => {
         const cat = await db.createCategory({
@@ -790,11 +819,11 @@ export const appRouter = router({
     update: adminProcedure
       .input(z.object({
         id: z.number(),
-        name: z.string().optional(),
-        color: z.string().optional(),
-        type: z.string().optional(),
-        icon: z.string().optional(),
-        sortOrder: z.number().optional(),
+        name: categoryNameSchema.optional(),
+        color: categoryColorSchema.optional(),
+        type: z.string().max(50).optional(),
+        icon: z.string().max(50).optional(),
+        sortOrder: z.number().int().min(-2147483648).max(2147483647).optional(),
       }))
       .mutation(async ({ input, ctx }) => {
         const { id, ...data } = input;

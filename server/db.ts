@@ -18,6 +18,7 @@ import {
 } from "../drizzle/schema";
 import { ENV } from './_core/env';
 import { sql, eq, and, gte, lte, asc } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 let _client: ReturnType<typeof postgres> | null = null;
@@ -622,6 +623,78 @@ export async function getEventById(id: number): Promise<Event | null> {
 
 // ============ CATEGORY FUNCTIONS ============
 
+const DEFAULT_CATEGORY_NAMES = ["Porta", "Observação", "Enfermaria", "Sala de Emergência", "Home Care"];
+const DEFAULT_CATEGORY_COLOR = "text-slate-700 bg-slate-50 dark:bg-slate-900/30 border-slate-200";
+
+function categoryName(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 100) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "O nome deve ter entre 1 e 100 caracteres." });
+  }
+  return trimmed;
+}
+
+function sameCategoryName(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+type CategoryTransaction = Parameters<Parameters<NonNullable<Awaited<ReturnType<typeof getDb>>>["transaction"]>[0]>[0];
+
+async function withCategoryLock<T>(userId: number, callback: (tx: CategoryTransaction) => Promise<T>): Promise<T> {
+  const db = await getDb();
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Banco de dados indisponível." });
+  return db.transaction(async tx => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(1128354887, ${userId})`);
+    return callback(tx);
+  });
+}
+
+async function userCategories(tx: CategoryTransaction, userId: number): Promise<Category[]> {
+  return tx.select().from(categories).where(eq(categories.userId, userId))
+    .orderBy(asc(categories.sortOrder), asc(categories.id));
+}
+
+export async function listUserCategories(userId: number): Promise<Category[]> {
+  return withCategoryLock(userId, async tx => {
+    const existing = await userCategories(tx, userId);
+    if (existing.some(c => c.isDefault)) return existing;
+
+    const defaults: Category[] = [];
+    for (const name of DEFAULT_CATEGORY_NAMES) {
+      const found = existing.find(c => sameCategoryName(c.name, name));
+      if (found) {
+        if (!found.isDefault) {
+          await tx.update(categories).set({ isDefault: true })
+            .where(and(eq(categories.id, found.id), eq(categories.userId, userId)));
+          found.isDefault = true;
+        }
+        defaults.push(found);
+      } else {
+        const [created] = await tx.insert(categories).values({
+          userId, name, color: DEFAULT_CATEGORY_COLOR, type: "outro", isDefault: true,
+        }).returning();
+        defaults.push(created);
+      }
+    }
+    if (!defaults.some(c => c.isDefault)) {
+      const [marked] = await tx.update(categories).set({ isDefault: true })
+        .where(and(eq(categories.id, defaults[0].id), eq(categories.userId, userId))).returning();
+      defaults[0] = marked;
+    }
+    const defaultIds = new Set(defaults.map(c => c.id));
+    const ordered = [...defaults, ...existing.filter(c => !defaultIds.has(c.id))];
+    for (let sortOrder = 0; sortOrder < ordered.length; sortOrder++) {
+      const category = ordered[sortOrder];
+      if (category.sortOrder !== sortOrder) {
+        await tx.update(categories).set({ sortOrder })
+          .where(and(eq(categories.id, category.id), eq(categories.userId, userId)));
+        category.sortOrder = sortOrder;
+      }
+    }
+    return ordered;
+  });
+}
+
 export async function getCategories(userId?: number): Promise<Category[]> {
   const db = await getDb();
   if (!db) {
@@ -635,7 +708,7 @@ export async function getCategories(userId?: number): Promise<Category[]> {
         .select()
         .from(categories)
         .where(sql`${categories.userId} = ${userId}`)
-        .orderBy(sql`${categories.sortOrder} ASC`);
+        .orderBy(asc(categories.sortOrder), asc(categories.id));
       return result;
     }
     return [];
@@ -645,47 +718,67 @@ export async function getCategories(userId?: number): Promise<Category[]> {
   }
 }
 
-export async function createCategory(data: InsertCategory): Promise<Category | null> {
-  const db = await getDb();
-  if (!db) return null;
-  try {
-    const result = await db.insert(categories).values(data).returning();
-    return result[0] || null;
-  } catch (error) {
-    console.error("[Database] Create category failed:", error);
-    throw error;
-  }
+export async function createCategory(data: InsertCategory, returnExisting = false): Promise<Category> {
+  if (data.userId == null) throw new TRPCError({ code: "BAD_REQUEST", message: "Usuário obrigatório." });
+  const userId = data.userId;
+  const name = categoryName(data.name);
+  return withCategoryLock(userId, async tx => {
+    const existing = await userCategories(tx, userId);
+    const duplicate = existing.find(c => sameCategoryName(c.name, name));
+    if (duplicate) {
+      if (returnExisting) return duplicate;
+      throw new TRPCError({ code: "CONFLICT", message: "Já existe uma categoria com esse nome." });
+    }
+    let sortOrder = existing.reduce((max, c) => Math.max(max, c.sortOrder), -1) + 1;
+    if (sortOrder > 2147483647) {
+      for (let index = 0; index < existing.length; index++) {
+        const category = existing[index];
+        await tx.update(categories).set({ sortOrder: index })
+          .where(and(eq(categories.id, category.id), eq(categories.userId, userId)));
+      }
+      sortOrder = existing.length;
+    }
+    const [created] = await tx.insert(categories).values({
+      userId, name, color: data.color || DEFAULT_CATEGORY_COLOR, type: data.type || "outro",
+      icon: data.icon ?? null, sortOrder, isDefault: false,
+    }).returning();
+    if (!created) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível criar a categoria." });
+    return created;
+  });
 }
 
 export async function updateCategory(id: number, userId: number, data: Partial<InsertCategory>): Promise<Category | null> {
-  const db = await getDb();
-  if (!db) return null;
-  try {
-    const result = await db
+  const name = data.name === undefined ? undefined : categoryName(data.name);
+  return withCategoryLock(userId, async tx => {
+    const existing = await userCategories(tx, userId);
+    if (!existing.some(c => c.id === id)) return null;
+    if (name !== undefined && existing.some(c => c.id !== id && sameCategoryName(c.name, name))) {
+      throw new TRPCError({ code: "CONFLICT", message: "Já existe uma categoria com esse nome." });
+    }
+    const updateData: Partial<InsertCategory> = {};
+    if (name !== undefined) updateData.name = name;
+    if (data.color !== undefined) updateData.color = data.color;
+    if (data.type !== undefined) updateData.type = data.type;
+    if (data.icon !== undefined) updateData.icon = data.icon;
+    if (data.sortOrder !== undefined) updateData.sortOrder = data.sortOrder;
+    if (!Object.keys(updateData).length) return existing.find(c => c.id === id)!;
+    const result = await tx
       .update(categories)
-      .set(data)
+      .set(updateData)
       .where(sql`${categories.id} = ${id} AND ${categories.userId} = ${userId}`)
       .returning();
     return result[0] || null;
-  } catch (error) {
-    console.error("[Database] Update category failed:", error);
-    throw error;
-  }
+  });
 }
 
 export async function deleteCategory(id: number, userId: number): Promise<boolean> {
-  const db = await getDb();
-  if (!db) return false;
-  try {
-    const result = await db
+  return withCategoryLock(userId, async tx => {
+    const result = await tx
       .delete(categories)
       .where(sql`${categories.id} = ${id} AND ${categories.userId} = ${userId}`)
       .returning();
     return result.length > 0;
-  } catch (error) {
-    console.error("[Database] Delete category failed:", error);
-    return false;
-  }
+  });
 }
 
 export async function createManyEvents(eventsData: InsertEvent[]): Promise<Event[]> {
