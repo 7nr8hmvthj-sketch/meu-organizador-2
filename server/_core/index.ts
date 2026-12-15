@@ -9,6 +9,7 @@ import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { validateSecurityEnv } from "./env";
 import { externalRouter } from "../routes/external";
+import secretarioRouter from "../routes/secretario";
 
 const CAPACITOR_ORIGIN = "capacitor://localhost";
 
@@ -67,6 +68,8 @@ async function startServer() {
   registerOAuthRoutes(app);
   // External integration API (Site da Residência)
   app.use("/api/external", externalRouter);
+  // Secretário IA (Muse)
+  app.use("/api/secretario", secretarioRouter);
   // tRPC API
   app.use(
     "/api/trpc",
