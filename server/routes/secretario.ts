@@ -43,7 +43,7 @@ const idempotencyCache = new Map<string, { payload: AgendaItemResponse; createdA
 
 function limparIdempotencyExpirado() {
   const agora = Date.now();
-  for (const [key, entry] of idempotencyCache.entries()) {
+  for (const [key, entry] of Array.from(idempotencyCache.entries())) {
     if (agora - entry.createdAt > IDEMPOTENCY_TTL_MS) {
       idempotencyCache.delete(key);
     }

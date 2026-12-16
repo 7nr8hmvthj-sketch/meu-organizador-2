@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
 import * as db from "../db";
 import {
   computeMonthlySummary,
@@ -14,9 +14,12 @@ export type ShiftPeriod = "MANHA" | "TARDE" | "NOITE" | "NOTURNO_12H" | "OUTRO";
 
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
-function getIntegrationUserId(): number {
-  const parsed = Number.parseInt(process.env.INTEGRATION_USER_ID || "1", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+function getAuthenticatedUserId(req: Request): number {
+  const userId = req.externalUserId;
+  if (typeof userId !== "number" || !Number.isSafeInteger(userId) || userId <= 0) {
+    throw new Error("externalUserId ausente: requireExternalApiKey não executado");
+  }
+  return userId;
 }
 
 function classifyShiftPeriod(
@@ -74,7 +77,7 @@ externalRouter.get("/shifts", async (req, res) => {
       return;
     }
 
-    const userId = getIntegrationUserId();
+    const userId = getAuthenticatedUserId(req);
     const [events, workplaces] = await Promise.all([
       db.getEventsByDateRange(userId, startDate, endDate),
       db.getWorkplaces(userId),
@@ -159,7 +162,7 @@ externalRouter.get("/financial", async (req, res) => {
       return;
     }
 
-    const userId = getIntegrationUserId();
+    const userId = getAuthenticatedUserId(req);
     const queryStart = getQueryStartDate(month, year);
     const queryEnd = getQueryEndDate(month, year);
 
