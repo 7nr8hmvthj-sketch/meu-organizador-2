@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Pencil, Trash2, Plus, Tags, DollarSign, Building } from "lucide-react";
+import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Pencil, Trash2, Plus, Tags, DollarSign, Building, FileSpreadsheet } from "lucide-react";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import CategoryManager from "./CategoryManager";
 import WorkplaceManager from "../components/WorkplaceManager";
@@ -14,6 +14,7 @@ import { UnlinkedRateManager } from "../components/UnlinkedRateManager";
 import FinancialDashboard from "../components/FinancialDashboard";
 import { MobileCalendar } from "@/components/MobileCalendar";
 import { ShiftDividerDialog } from "@/components/ShiftDividerDialog";
+import CsvManager from "@/components/CsvManager";
 import { CUSTOM_EVENT_TYPE, EventTypeSelect } from "@/components/EventTypeSelect";
 import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameMonth, isToday, addMonths, subMonths, getDay, getDate } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -69,6 +70,7 @@ export default function CalendarPage() {
   const [showAddEventModal, setShowAddEventModal] = useState(false);
 
   const [showShiftDivider, setShowShiftDivider] = useState(false);
+  const [showCsvManager, setShowCsvManager] = useState(false);
   
   const [deleteMode, setDeleteMode] = useState<'single' | 'future' | 'all'>('single');
 
@@ -126,7 +128,7 @@ export default function CalendarPage() {
   const isTrainer = authData?.user?.role === "trainer";
   const isAdmin = authData?.user?.role === "admin";
 
-  const { data: workplaces = [] } = trpc.workplaces.list.useQuery(undefined, {
+  const { data: workplaces = [], isSuccess: workplacesReady, isError: workplacesError } = trpc.workplaces.list.useQuery(undefined, {
     enabled: Boolean(authData?.user) && !isTrainer,
   });
 
@@ -404,7 +406,12 @@ export default function CalendarPage() {
               <Tags className="w-4 h-4" />
               <span className="hidden sm:inline ml-1">Categorias</span>
             </Button>
-            {/* CSV button hidden for now */}
+            {!isRestrictedUser && (
+              <Button variant="outline" size="sm" onClick={() => workplacesError ? toast.error("Não foi possível carregar os locais de trabalho.") : setShowCsvManager(true)} disabled={!workplacesReady && !workplacesError} className="px-2" title="Importar / Exportar CSV" aria-label="Importar / Exportar CSV">
+                <FileSpreadsheet className="w-4 h-4" />
+                <span className="hidden sm:inline ml-1">CSV</span>
+              </Button>
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -1041,6 +1048,7 @@ export default function CalendarPage() {
       </Dialog>
 
       <ShiftDividerDialog open={showShiftDivider} onOpenChange={setShowShiftDivider} />
+      {!isRestrictedUser && <CsvManager open={showCsvManager} onOpenChange={setShowCsvManager} workplaces={workplaces} isAdmin={isAdmin} />}
     </div>
   );
 }

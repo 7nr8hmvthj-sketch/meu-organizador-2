@@ -1,4 +1,5 @@
 import { COOKIE_NAME } from "@shared/const";
+import { csvEventKey } from "@shared/csvEventKey";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
@@ -384,6 +385,45 @@ export const appRouter = router({
         const effectiveUserId = await getEffectiveUserId(ctx.user);
         const events = await db.getEventsByDateRange(effectiveUserId, input.startDate, input.endDate);
         return normalizeEvents(hideRemindersForTrainer(events, ctx.user.role));
+      }),
+
+    importCsv: nonTrainerProcedure
+      .input(z.array(z.object({
+        date: dateStringSchema,
+        type: z.string().trim().min(1).max(100),
+        description: z.string().optional(),
+        startTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
+        endTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
+        workplaceId: z.number().int().positive().optional(),
+        isShift: z.boolean(),
+        isPassed: z.boolean(),
+        isCancelled: z.boolean(),
+      })).min(1))
+      .mutation(async ({ input, ctx }) => {
+        if (ctx.user.role !== "admin" && input.some(e => e.isPassed || e.isCancelled)) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Somente administradores podem importar eventos repassados ou cancelados." });
+        }
+        const userId = await getEffectiveUserId(ctx.user);
+        const workplaces = await db.getWorkplaces(ctx.user.userId);
+        if (input.some(e => e.workplaceId && !workplaces.some(w => w.id === e.workplaceId))) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Local de trabalho inválido." });
+        }
+        const dates = input.map(e => e.date).sort();
+        const existing = await db.getEventsByDateRange(userId, dates[0], dates[dates.length - 1]);
+        const keys = new Set(existing.map(csvEventKey));
+        const newEvents = input.filter(e => {
+          const key = csvEventKey(e);
+          if (keys.has(key)) return false;
+          keys.add(key);
+          return true;
+        });
+        const created = await db.createManyEvents(newEvents.map(e => ({
+          ...e, userId, createdBy: ctx.user.username,
+        })));
+        if (created.length !== newEvents.length) {
+          throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Não foi possível salvar todos os eventos." });
+        }
+        return { imported: created.length, duplicates: input.length - created.length };
       }),
     
     // ATUALIZADO: Aceita workplaceId
