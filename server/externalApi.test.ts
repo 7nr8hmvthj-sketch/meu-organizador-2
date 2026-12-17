@@ -75,6 +75,30 @@ describe("external API user resolution", () => {
     expect(dbMock.getWorkplaceAdjustments).toHaveBeenLastCalledWith(3, 1, 2026);
   });
 
+  it("resolves EXTERNAL_EXTRA_KEYS to their own users and keeps legacy keys working", async () => {
+    process.env.EXTERNAL_EXTRA_KEYS = "150034:amanda-key,150030:jor:key,bad,x:y";
+    const q = "/shifts?startDate=2026-01-01&endDate=2026-01-31";
+
+    await get(q, "amanda-key");
+    expect(dbMock.getWorkplaces).toHaveBeenLastCalledWith(150034);
+    await get(q, "jor:key");
+    expect(dbMock.getWorkplaces).toHaveBeenLastCalledWith(150030);
+    await get(q, "main-key");
+    expect(dbMock.getWorkplaces).toHaveBeenLastCalledWith(1);
+    await get(q, "giovana-key");
+    expect(dbMock.getWorkplaces).toHaveBeenLastCalledWith(3);
+
+    const res = await fetch(`${base}/financial?year=2026&month=1&userId=1`, {
+      headers: { Authorization: "Bearer amanda-key", "x-user-id": "1" },
+    });
+    expect(res.status).toBe(200);
+    expect(dbMock.getUnlinkedRates).toHaveBeenLastCalledWith(150034);
+
+    expect((await get("/health", "y")).status).toBe(401);
+    expect((await get("/health", "wrong")).status).toBe(401);
+    delete process.env.EXTERNAL_EXTRA_KEYS;
+  });
+
   it("honors configured user id env vars", async () => {
     process.env.INTEGRATION_USER_ID = "7";
     process.env.GIOVANA_INTEGRATION_USER_ID = "9";

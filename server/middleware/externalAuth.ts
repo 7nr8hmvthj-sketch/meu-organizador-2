@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import type { NextFunction, Request, Response } from "express";
+import { matchExtraCredential, parseExtraCredentials } from "./extraCredentials";
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -42,7 +43,10 @@ export function resolveExternalUserId(provided: string): number | null {
   // If both keys were configured identically, the main profile wins.
   if (mainMatch) return parseUserId(process.env.INTEGRATION_USER_ID, 1);
   if (giovanaMatch) return parseUserId(process.env.GIOVANA_INTEGRATION_USER_ID, 3);
-  return null;
+  return matchExtraCredential(
+    parseExtraCredentials(process.env.EXTERNAL_EXTRA_KEYS),
+    provided
+  );
 }
 
 export function requireExternalApiKey(
