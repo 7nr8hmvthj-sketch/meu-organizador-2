@@ -1,5 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
-import crypto from "crypto";
+import { matchExtraCredential, parseExtraCredentials, safeEqual } from "../middleware/extraCredentials";
 import * as db from "../db";
 
 const router = Router();
@@ -50,6 +50,21 @@ function limparIdempotencyExpirado() {
   }
 }
 
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      /** userId resolved on the server from the authenticated secretario token. */
+      secretarioUserId?: number | null;
+    }
+  }
+}
+
+function resolverMainOwnerUserId(): number | null {
+  const id = Number(process.env.MUSE_OWNER_USER_ID || "1");
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
 // --- Autenticação Bearer Token (comparação segura contra timing attack) ---
 function autenticarSecretario(req: Request, res: Response, next: NextFunction) {
   res.setHeader("Cache-Control", "no-store");
@@ -57,8 +72,9 @@ function autenticarSecretario(req: Request, res: Response, next: NextFunction) {
   const tokenEsperado = (
     process.env.MUSE_READ_TOKEN || process.env.SECRETARIO_API_TOKEN
   )?.trim();
+  const extras = parseExtraCredentials(process.env.MUSE_EXTRA_TOKENS);
 
-  if (!tokenEsperado) {
+  if (!tokenEsperado && extras.length === 0) {
     return res.status(500).json({ erro: "Token de integração não configurado no servidor." });
   }
 
@@ -66,23 +82,24 @@ function autenticarSecretario(req: Request, res: Response, next: NextFunction) {
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   const tokenRecebido = match?.[1]?.trim() ?? "";
 
-  const bufEsperado = Buffer.from(tokenEsperado, "utf8");
-  const bufRecebido = Buffer.from(tokenRecebido, "utf8");
-
-  const valido =
-    bufEsperado.length === bufRecebido.length &&
-    crypto.timingSafeEqual(bufEsperado, bufRecebido);
-
-  if (!valido) {
-    return res.status(401).json({ erro: "não autorizado" });
+  // O token principal tem precedência sobre os extras.
+  if (tokenEsperado && safeEqual(tokenEsperado, tokenRecebido)) {
+    req.secretarioUserId = resolverMainOwnerUserId();
+    return next();
   }
 
-  return next();
+  const extraUserId = matchExtraCredential(extras, tokenRecebido);
+  if (extraUserId !== null) {
+    req.secretarioUserId = extraUserId;
+    return next();
+  }
+
+  return res.status(401).json({ erro: "não autorizado" });
 }
 
-function getOwnerUserId(): number | null {
-  const id = Number(process.env.MUSE_OWNER_USER_ID || "1");
-  return Number.isInteger(id) && id > 0 ? id : null;
+function getOwnerUserId(req: Request): number | null {
+  const id = req.secretarioUserId;
+  return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null;
 }
 
 function validarCamposCorpo(body: Record<string, unknown>): string | null {
@@ -280,7 +297,7 @@ router.get("/ping", (_req: Request, res: Response) => {
 // --- 2. GET /api/secretario/agenda ---
 router.get("/agenda", async (req: Request, res: Response) => {
   try {
-    const ownerUserId = getOwnerUserId();
+    const ownerUserId = getOwnerUserId(req);
     if (!ownerUserId) {
       return res.status(500).json({ erro: "Usuário proprietário não configurado." });
     }
@@ -360,12 +377,15 @@ router.get("/agenda", async (req: Request, res: Response) => {
 // --- 3. POST /api/secretario/agenda ---
 router.post("/agenda", async (req: Request, res: Response) => {
   try {
-    const ownerUserId = getOwnerUserId();
+    const ownerUserId = getOwnerUserId(req);
     if (!ownerUserId) {
       return res.status(500).json({ erro: "Usuário proprietário não configurado." });
     }
 
-    const idempotencyKey = req.header("Idempotency-Key")?.trim();
+    const idempotencyHeader = req.header("Idempotency-Key")?.trim();
+    const idempotencyKey = idempotencyHeader
+      ? `${ownerUserId}:${req.method}:${req.baseUrl}${req.path}:${idempotencyHeader}`
+      : undefined;
     if (idempotencyKey) {
       limparIdempotencyExpirado();
       const cached = idempotencyCache.get(idempotencyKey);
@@ -467,7 +487,7 @@ router.post("/agenda", async (req: Request, res: Response) => {
 // --- 4. PATCH /api/secretario/agenda/:id ---
 router.patch("/agenda/:id", async (req: Request, res: Response) => {
   try {
-    const ownerUserId = getOwnerUserId();
+    const ownerUserId = getOwnerUserId(req);
     if (!ownerUserId) {
       return res.status(500).json({ erro: "Usuário proprietário não configurado." });
     }
@@ -607,7 +627,7 @@ router.patch("/agenda/:id", async (req: Request, res: Response) => {
 // --- 5. DELETE /api/secretario/agenda/:id ---
 router.delete("/agenda/:id", async (req: Request, res: Response) => {
   try {
-    const ownerUserId = getOwnerUserId();
+    const ownerUserId = getOwnerUserId(req);
     if (!ownerUserId) {
       return res.status(500).json({ erro: "Usuário proprietário não configurado." });
     }
