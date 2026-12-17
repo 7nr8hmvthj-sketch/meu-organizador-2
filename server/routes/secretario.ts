@@ -22,8 +22,12 @@ interface AgendaItemResponse {
   valor: number | null;
   moeda: "BRL";
   atualizado_em: string;
+  passado: boolean;
+  motivo_passado: string | null;
   avisos?: string[];
 }
+
+const MOTIVO_PASSADO_MAX = 500;
 
 const CAMPOS_PERMITIDOS_ESCRITA = new Set([
   "tipo",
@@ -35,6 +39,8 @@ const CAMPOS_PERMITIDOS_ESCRITA = new Set([
   "descricao",
   "status",
   "valor",
+  "passado",
+  "motivo_passado",
 ]);
 
 // Cache em memória para Idempotency-Key (TTL de 24h)
@@ -109,6 +115,31 @@ function validarCamposCorpo(body: Record<string, unknown>): string | null {
     }
   }
   return null;
+}
+
+// Valida `passado` (boolean) e `motivo_passado` (string | null, trim + máx. 500 chars; vazio vira null).
+function validarCamposPassado(
+  body: Record<string, unknown>
+): { erro: string } | { passado?: boolean; motivo?: string | null } {
+  const resultado: { passado?: boolean; motivo?: string | null } = {};
+
+  if (body.passado !== undefined) {
+    if (typeof body.passado !== "boolean") {
+      return { erro: "Campo 'passado' deve ser boolean." };
+    }
+    resultado.passado = body.passado;
+  }
+
+  if (body.motivo_passado !== undefined) {
+    const motivo = body.motivo_passado;
+    if (motivo !== null && typeof motivo !== "string") {
+      return { erro: "Campo 'motivo_passado' deve ser string ou null." };
+    }
+    resultado.motivo =
+      motivo === null ? null : motivo.trim().slice(0, MOTIVO_PASSADO_MAX) || null;
+  }
+
+  return resultado;
 }
 
 // --- Helpers de Data/Fuso (America/Sao_Paulo -> -03:00) ---
@@ -231,6 +262,8 @@ function mapearEventoParaResposta(
     valor: ev.value !== undefined && ev.value !== null ? Number(ev.value) : null,
     moeda: "BRL",
     atualizado_em: formatarIsoSaoPaulo(ev.updatedAt ?? ev.createdAt ?? new Date()),
+    passado: Boolean(ev.isPassed),
+    motivo_passado: ev.passedReason ?? null,
   };
 }
 
@@ -435,6 +468,11 @@ router.post("/agenda", async (req: Request, res: Response) => {
       return res.status(400).json({ erro: "Campo 'valor' deve ser um número não negativo ou null." });
     }
 
+    const passadoValidado = validarCamposPassado(body);
+    if ("erro" in passadoValidado) {
+      return res.status(400).json({ erro: passadoValidado.erro });
+    }
+
     const diaInteiro = Boolean(dia_inteiro);
     const inicioSp = extrairDataHoraSaoPaulo(dtInicio);
     const fimSp = extrairDataHoraSaoPaulo(dtFim);
@@ -450,7 +488,8 @@ router.post("/agenda", async (req: Request, res: Response) => {
       endTime: diaInteiro ? null : fimSp.hhmm,
       isShift: tipo === "plantao",
       isCancelled: statusFinal === "cancelado",
-      isPassed: false,
+      isPassed: passadoValidado.passado ?? false,
+      passedReason: passadoValidado.motivo ?? null,
       workplaceId,
       value: valor !== undefined && valor !== null ? String(valor) : null,
       createdBy: "muse",
@@ -535,6 +574,11 @@ router.patch("/agenda/:id", async (req: Request, res: Response) => {
       return res.status(400).json({ erro: "Campo 'valor' deve ser um número não negativo ou null." });
     }
 
+    const passadoValidado = validarCamposPassado(body);
+    if ("erro" in passadoValidado) {
+      return res.status(400).json({ erro: passadoValidado.erro });
+    }
+
     const { workplaceId, workplaceMap } = await resolverWorkplaceId(ownerUserId, local);
     const atualMapeado = mapearEventoParaResposta(existente, workplaceMap);
 
@@ -574,6 +618,16 @@ router.patch("/agenda/:id", async (req: Request, res: Response) => {
     }
     if (local !== undefined) updateData.workplaceId = local ? workplaceId : null;
     if (valor !== undefined) updateData.value = valor !== null ? String(valor) : null;
+
+    // Aplicado após `status` para que um `passado` explícito prevaleça.
+    // Mesma regra da interface web (unmarkPassed): passado=false sem motivo explícito limpa passedReason.
+    if (passadoValidado.passado !== undefined) {
+      updateData.isPassed = passadoValidado.passado;
+      if (!passadoValidado.passado && passadoValidado.motivo === undefined) {
+        updateData.passedReason = null;
+      }
+    }
+    if (passadoValidado.motivo !== undefined) updateData.passedReason = passadoValidado.motivo;
 
     if (escopo === "serie") {
       const refYmd = normalizarDataYMD(existente.date);
